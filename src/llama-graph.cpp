@@ -1940,14 +1940,20 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids,
           ggml_tensor * slots,
-                 bool   cached) const {
+                 bool   cached,
+          ggml_tensor ** s_rows) const {
     ggml_tensor * w_s = get_weight_scale(w);
     ggml_tensor * x_s = get_input_scale(w);
+
+    // Defer per-expert scalar weight scales to caller when requested (e.g., situ_scaled / router weights)
+    const bool defer_w_s = s_rows && w_s && loras->empty() && slots == nullptr &&
+            w_s->ne[1] == 1 && ggml_nelements(w_s) == w->ne[2];
+
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, defer_w_s ? nullptr : w_s, x_s) :
         ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
@@ -1959,6 +1965,16 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // after the NVFP4 default, so that the policy can request a higher precision
     prec_policy.apply(res, w);
 
+    if (defer_w_s) {
+        const int64_t n_expert = w_s->ne[0];
+        const int64_t n_tokens = cur->ne[2];
+        ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
+        // get_rows pairs the batches of s and ids: one token needs no copy per token
+        if (n_tokens > 1) {
+            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+        }
+        *s_rows = ggml_get_rows(ctx0, s, ids);
+    }
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
         if (lw == nullptr) {
@@ -2565,12 +2581,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
     // ids are the selected experts, for the biases and scales
+    // the per-expert down scale, gathered per row, when it is folded into the router weights
+    ggml_tensor * down_s = nullptr;
+
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
         ggml_tensor * up = nullptr;
 
+        // situ takes the per-expert gate_up scale as a row scale, the down scale joins the router weights
+        ggml_tensor * gate_up_s = nullptr;
+        const bool fold_scales = type_op == LLM_FFN_SITU && !gate_up_exps_b && !mm_ids;
+
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
-            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
+            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached, fold_scales ? &gate_up_s : nullptr); // [n_ff*2, n_expert_used, n_tokens]
             cb(gate_up, "ffn_moe_gate_up", il);
 
             if (gate_up_exps_b) {
@@ -2646,7 +2669,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     const float beta = hparams.situ_beta;
                     const float lb   = hparams.situ_linear_beta;
 
-                    cur = ggml_situ(ctx0, cur, up, beta, lb);
+                    cur = gate_up_s ? ggml_situ_scaled(ctx0, cur, up, gate_up_s, beta, lb) : ggml_situ(ctx0, cur, up, beta, lb);
                     cb(cur, "ffn_moe_situ", il);
                 } break;
             case LLM_FFN_GELU:
@@ -2699,7 +2722,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached,
+                fold_scales && !down_exps_b && !post_exp_norm && !weight_before_ffn ? &down_s : nullptr); // [n_embd, n_expert_used, n_tokens]
         cb(experts, "ffn_moe_down", il);
 
         if (amax_src1.scale_s) {
@@ -2729,7 +2753,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     if (!weight_before_ffn) {
-        experts = ggml_mul(ctx0, experts, weights);
+        // the down scale times the router weights: [1, n_used, n_tokens], off the path of the experts
+        experts = ggml_mul(ctx0, experts, down_s ? ggml_mul(ctx0, weights, down_s) : weights);
         cb(experts, "ffn_moe_weighted", il);
     }
 
