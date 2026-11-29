@@ -467,17 +467,19 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * k_dyn = is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]);
         ggml_tensor * v_dyn = is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]);
 
-        // expand independent input projections before the convolutions so backends can overlap them
+        // expand independent input projections grouped by shared input so backends can fuse or overlap them
         ggml_build_forward_expand(gf, Qcur);
-        ggml_build_forward_expand(gf, Kcur);
-        ggml_build_forward_expand(gf, Vcur);
         ggml_build_forward_expand(gf, Rcur);
-        ggml_build_forward_expand(gf, sinks);
         ggml_build_forward_expand(gf, gate);
+        ggml_build_forward_expand(gf, Kcur);
         if (k_dyn) {
             ggml_build_forward_expand(gf, k_dyn);
+        }
+        ggml_build_forward_expand(gf, Vcur);
+        if (v_dyn) {
             ggml_build_forward_expand(gf, v_dyn);
         }
+        ggml_build_forward_expand(gf, sinks);
 
         Kcur = convolve(Kcur, layer.attn_k_conv, k_dyn, state, history, recr, 0);
         Vcur = convolve(Vcur, layer.attn_v_conv, v_dyn, state, history, recr, n_embd_k_gqa);

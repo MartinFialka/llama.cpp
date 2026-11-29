@@ -10223,6 +10223,69 @@ struct test_mul_l2_norm_fuse : public test_case {
     }
 };
 
+// Multi-pointer same-input Q8_0 MUL_MAT fusion (2..5 consecutive Q8_0 mat-vecs sharing src1)
+struct test_mul_mat_q8_0_multi_fuse : public test_case {
+    const int64_t k;
+    const int64_t n_tok;
+    const std::vector<int64_t> rows;
+    const bool diff_src1;
+    std::vector<ggml_tensor *> outs;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_Q8_0_MULTI_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+
+    std::string vars() override {
+        std::string r = "[";
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (i > 0) {
+                r += ",";
+            }
+            r += std::to_string(rows[i]);
+        }
+        r += "]";
+        return "k=" + std::to_string(k) + ",n_tok=" + std::to_string(n_tok) +
+               ",rows=" + r + ",diff_src1=" + std::to_string(diff_src1);
+    }
+
+    test_mul_mat_q8_0_multi_fuse(int64_t k, std::vector<int64_t> rows, int64_t n_tok = 1, bool diff_src1 = false)
+        : k(k), n_tok(n_tok), rows(std::move(rows)), diff_src1(diff_src1) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outs.clear();
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tok);
+        ggml_set_name(x, "x");
+        ggml_tensor * x2 = diff_src1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tok) : nullptr;
+        if (x2) {
+            ggml_set_name(x2, "x2");
+        }
+
+        for (size_t i = 0; i < rows.size(); ++i) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, rows[i]);
+            ggml_format_name(w, "w%zu", i);
+            ggml_tensor * cur_x = (diff_src1 && i == 1) ? x2 : x;
+            ggml_tensor * y = ggml_mul_mat(ctx, w, cur_x);
+            ggml_format_name(y, "y%zu", i);
+            ggml_build_forward_expand(gf, y);
+            outs.push_back(y);
+        }
+
+        ggml_tensor * out = outs[0];
+        for (size_t i = 1; i < outs.size(); ++i) {
+            out = ggml_concat(ctx, out, outs[i], 0);
+        }
+        ggml_set_name(out, "out");
+        outs.push_back(out);
+        return out;
+    }
+};
+
 // GGML_OP_ACC
 struct test_acc : public test_case {
     const ggml_type type;
@@ -12346,6 +12409,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_l2_norm_fuse({512,  4, 2, 1}, 22.627417f, post_mode));
             test_cases.emplace_back(new test_mul_l2_norm_fuse({19,   5, 2, 1}, 8.0f,       post_mode));
         }
+        test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(256, {128, 64}));
+        test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(256, {1, 7, 13}));
+        test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(256, {3, 19, 33, 65, 129}));
+        test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(2304, {3072, 384, 3072}));
+        test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(2304, {3072, 384, 3072, 1024, 1024}));
+        test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(256, {16, 24, 32}, 1, true));
+        test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(256, {32, 64, 48}, 2, false));
         return test_cases;
     }
     std::default_random_engine rng(0);
@@ -15623,6 +15693,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q4_0, 128, 256, n_tok));
         test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q8_0, 128, 256, n_tok));
     }
+    test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(256, {128, 64}));
+    test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(256, {1, 7, 13}));
+    test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(256, {3, 19, 33, 65, 129}));
+    test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(256, {16, 24, 32}, 1, true));
+    test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(256, {32, 64, 48}, 2, false));
 
     for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID, GATING_FUNC_SOFTMAX_WEIGHT, GATING_FUNC_SQRT_SOFTPLUS}) {
         for (bool with_norm : {false, true}) {

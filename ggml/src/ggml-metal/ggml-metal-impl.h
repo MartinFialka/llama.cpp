@@ -577,6 +577,16 @@ typedef struct {
     int16_t  r3;
 } ggml_metal_kargs_mul_mv;
 
+#define GGML_METAL_MUL_MV_MULTI_MAX 5
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  n_mats;
+    int32_t  ne01[GGML_METAL_MUL_MV_MULTI_MAX];
+    int32_t  tg_end[GGML_METAL_MUL_MV_MULTI_MAX];
+    uint64_t nb01[GGML_METAL_MUL_MV_MULTI_MAX];
+} ggml_metal_kargs_mul_mv_multi;
+
 typedef struct {
     int32_t  ne00;
     int32_t  ne01;

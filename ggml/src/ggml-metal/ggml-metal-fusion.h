@@ -49,6 +49,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SIGMOID_MUL,      // UNARY(SIGMOID) + MUL (gated attention output)
     GGML_METAL_FUSION_MUL_L2_NORM,      // MUL + L2_NORM (scaled L2 clip)
     GGML_METAL_FUSION_MUL_L2_NORM_MUL,  // MUL + L2_NORM + MUL (scaled L2 clip + post scale, e.g. tau)
+    GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI, // MUL_MAT(Q8_0, F32) x N (N in [2, 5]) sharing src1
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

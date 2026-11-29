@@ -2851,8 +2851,64 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     return n_fuse;
 }
 
+// fused multi-pointer Q8_0 mat-vec sharing one contiguous 1-column F32 src1
+static int ggml_metal_op_mul_mat_q8_0_multi(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    GGML_ASSERT(n_fuse >= 2 && n_fuse <= GGML_METAL_MUL_MV_MULTI_MAX);
+
+    ggml_tensor * op0 = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_q8_0_multi(lib);
+
+    const int nr0    = pipeline.nr0;
+    const int nsg    = pipeline.nsg;
+    const int r0_ptg = nr0 * nsg;
+
+    ggml_metal_kargs_mul_mv_multi args = {};
+    args.ne00   = (int32_t) op0->src[0]->ne[0];
+    args.n_mats = n_fuse;
+
+    int total_tg = 0;
+    for (int k = 0; k < n_fuse; ++k) {
+        const ggml_tensor * opk = ctx->node(idx + k);
+        const int32_t ne01_k = (int32_t) opk->src[0]->ne[1];
+        const int32_t n_tg_k = (ne01_k + r0_ptg - 1) / r0_ptg;
+
+        total_tg += n_tg_k;
+        args.ne01[k]   = ne01_k;
+        args.tg_end[k] = total_tg;
+        args.nb01[k]   = opk->src[0]->nb[1];
+    }
+
+    const ggml_metal_buffer_id bid_src0_0 = ggml_metal_get_buffer_id(op0->src[0]);
+    const ggml_metal_buffer_id bid_dst_0  = ggml_metal_get_buffer_id(op0);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op0->src[1]), 1);
+
+    for (int k = 0; k < GGML_METAL_MUL_MV_MULTI_MAX; ++k) {
+        const ggml_metal_buffer_id bid_src0 = k < n_fuse ? ggml_metal_get_buffer_id(ctx->node(idx + k)->src[0]) : bid_src0_0;
+        const ggml_metal_buffer_id bid_dst  = k < n_fuse ? ggml_metal_get_buffer_id(ctx->node(idx + k))         : bid_dst_0;
+
+        ggml_metal_encoder_set_buffer(enc, bid_src0, 2 + k);
+        ggml_metal_encoder_set_buffer(enc, bid_dst,  2 + GGML_METAL_MUL_MV_MULTI_MAX + k);
+    }
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, total_tg, 1, 1, 32, nsg, 1);
+
+    return n_fuse;
+}
+
 // the generic mat-vec kernel, or its 2-row Q4_0 variant if nc
 static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+    const int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI);
+    if (n_fuse > 1) {
+        return ggml_metal_op_mul_mat_q8_0_multi(ctx, idx, n_fuse);
+    }
+
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;
