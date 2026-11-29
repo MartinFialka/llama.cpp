@@ -100,8 +100,8 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
 
     const int64_t n_core = core_end - core_start;
     if (legacy) {
-        legacy_res_query    = create_tensor(tn(LLM_TENSOR_LOOP_RES_QUERY,    "weight"), {n_embd, 2*n_core}, 0);
-        legacy_kv_res_query = create_tensor(tn(LLM_TENSOR_LOOP_KV_RES_QUERY, "weight"), {n_embd, 2*n_core}, 0);
+        legacy_res_query    = create_tensor(tn(LLM_TENSOR_LOOP_RES_QUERY,    "weight"), {n_embd, 2*n_core}, TENSOR_NO_SCALE);
+        legacy_kv_res_query = create_tensor(tn(LLM_TENSOR_LOOP_KV_RES_QUERY, "weight"), {n_embd, 2*n_core}, TENSOR_NO_SCALE);
     }
 
     loop_layers.resize(n_core);
@@ -109,7 +109,7 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
         auto & l = loop_layers[il - core_start];
         // the q, k, v and ffn message queries, built in the graph for the legacy layout
         if (!legacy) {
-            l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, 0);
+            l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, TENSOR_NO_SCALE);
         }
         for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
             l.ctrl_down[c]   = create_tensor(tn(legacy ? legacy_down[c]   : down[c],   "weight", il), {2*n_embd, rank}, 0);

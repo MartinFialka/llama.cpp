@@ -1536,6 +1536,11 @@ static bool ggml_metal_supports_mul_mat_op(
         return false;
     }
 
+    // BF16 src1 kernels: mul_mv for F32 and BF16 src0, mul_mm for BF16 src0
+    if (op->src[1]->type == GGML_TYPE_BF16) {
+        return op->op == GGML_OP_MUL_MAT && (op->src[0]->type == GGML_TYPE_BF16 || (op->src[0]->type == GGML_TYPE_F32 && !mm_path));
+    }
+
     if (op->src[1]->type != GGML_TYPE_F16) {
         return true;
     }
@@ -1596,6 +1601,15 @@ static bool ggml_metal_fa_layout_ok(const struct ggml_tensor * op) {
 }
 
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
+    // MXFP8 has no Metal kernels: report it unsupported so the scheduler keeps these ops on the
+    // CPU instead of aborting in the pipeline lookup
+    for (int i = -1; i < GGML_MAX_SRC; ++i) {
+        const struct ggml_tensor * t = i < 0 ? op : op->src[i];
+        if (t != NULL && t->type == GGML_TYPE_MXFP8) {
+            return false;
+        }
+    }
+
     const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
     const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
     const bool has_bfloat              = dev->props.has_bfloat;
@@ -1609,6 +1623,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (op->src[i] != NULL && op->src[i]->type == GGML_TYPE_BF16) {
                 return false;
             }
+        }
+    }
+
+    // IQ1_XS/IQ1_XXS/IQ1_XXXS have no Metal kernels: report them unsupported so the scheduler
+    // keeps these ops on the CPU instead of aborting in the pipeline lookup
+    for (int i = -1; i < GGML_MAX_SRC; ++i) {
+        const struct ggml_tensor * t = i < 0 ? op : op->src[i];
+        if (t != NULL && (t->type == GGML_TYPE_IQ1_XS || t->type == GGML_TYPE_IQ1_XXS || t->type == GGML_TYPE_IQ1_XXXS)) {
+            return false;
         }
     }
 
