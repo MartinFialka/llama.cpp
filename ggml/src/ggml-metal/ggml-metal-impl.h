@@ -742,8 +742,11 @@ typedef struct {
     uint64_t nbs2;   // states, per token
     uint64_t nb1;    // dst, per query
     uint64_t nb2;    // dst, per token
+    uint64_t nbn1;   // dst_norm, per query (when fused with RMS_NORM)
+    uint64_t nbn2;   // dst_norm, per token (when fused with RMS_NORM)
     float    scale;
     float    eps;
+    float    eps_norm;
 } ggml_metal_kargs_depth_mix;
 
 typedef struct {
@@ -799,6 +802,21 @@ typedef struct {
     uint64_t nb1;   // dst, per token
     uint64_t nb2;   // dst, per batch
 } ggml_metal_kargs_ctrl_fg_loop_gate;
+
+typedef struct {
+    int32_t  Ea;
+    int32_t  Eb;
+    int32_t  r2;    // B / B_w
+    int32_t  ba;    // 1: a broadcasts over the batch
+    uint64_t nbw1;  // W, per output row
+    uint64_t nbw2;  // W, per batch
+    uint64_t nba1;  // a, per token
+    uint64_t nba2;  // a, per batch
+    uint64_t nbb1;  // b, per token
+    uint64_t nbb2;  // b, per batch
+    uint64_t nb1;   // dst, per token
+    uint64_t nb2;   // dst, per batch
+} ggml_metal_kargs_concat_mul_mv;
 
 typedef struct {
     int64_t  ne00;

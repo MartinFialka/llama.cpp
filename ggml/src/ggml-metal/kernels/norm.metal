@@ -449,8 +449,9 @@ kernel void kernel_group_norm_f32(
 
 // attention over depth, one threadgroup of 8 simdgroups per token: the squares of cur and the dots of every row with every
 // query in one pass, then the softmax per query and the mix in a second pass. rows: [states..., rms_norm(cur)]
-constant short FC_depth_mix_nq [[function_constant(FC_DEPTH_MIX + 0)]];
-constant short FC_depth_mix_nb [[function_constant(FC_DEPTH_MIX + 1)]];
+constant short FC_depth_mix_nq   [[function_constant(FC_DEPTH_MIX + 0)]];
+constant short FC_depth_mix_nb   [[function_constant(FC_DEPTH_MIX + 1)]];
+constant bool  FC_depth_mix_norm [[function_constant(FC_DEPTH_MIX + 2)]];
 
 #define DM_NQ   FC_depth_mix_nq
 #define DM_NB   FC_depth_mix_nb
@@ -462,6 +463,7 @@ kernel void kernel_depth_mix_f32(
         device const char * query,
         device const char * states,
         device       char * dst,
+        device       char * dst_norm,
         threadgroup float * shmem [[threadgroup(0)]],
         uint   tgpig[[threadgroup_position_in_grid]],
         ushort tpitg[[thread_index_in_threadgroup]],
@@ -543,6 +545,13 @@ kernel void kernel_depth_mix_f32(
         }
     }
 
+    float sum_sq[4];
+    if (FC_depth_mix_norm) {
+        for (short q = 0; q < DM_NQ; ++q) {
+            sum_sq[q] = 0.0f;
+        }
+    }
+
     for (int i = tpitg; i < n4; i += ntg) {
         const float4 xn = x[i]*r;
         float4 sv[8];
@@ -555,6 +564,43 @@ kernel void kernel_depth_mix_f32(
                 o += p[q][b]*sv[b];
             }
             ((device float4 *) (dst + q*args.nb1 + tgpig*args.nb2))[i] = o;
+            if (FC_depth_mix_norm) {
+                sum_sq[q] += dot(o, o);
+            }
+        }
+    }
+
+    if (FC_depth_mix_norm) {
+        for (short q = 0; q < DM_NQ; ++q) {
+            sum_sq[q] = simd_sum(sum_sq[q]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tiisg == 0) {
+            for (short q = 0; q < DM_NQ; ++q) {
+                shmem[sgitg*DM_NQ + q] = sum_sq[q];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tpitg < DM_NQ) {
+            float v = 0.0f;
+            for (short g = 0; g < n_sg; ++g) {
+                v += shmem[g*DM_NQ + tpitg];
+            }
+            shmem[8*DM_NQ + tpitg] = 1.0f/sqrt(v/args.ne0 + args.eps_norm);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float rn[4];
+        for (short q = 0; q < DM_NQ; ++q) {
+            rn[q] = shmem[8*DM_NQ + q];
+        }
+
+        for (int i = tpitg; i < n4; i += ntg) {
+            for (short q = 0; q < DM_NQ; ++q) {
+                const float4 o = ((device const float4 *) (dst + q*args.nb1 + tgpig*args.nb2))[i];
+                ((device float4 *) (dst_norm + q*args.nbn1 + tgpig*args.nbn2))[i] = o*rn[q];
+            }
         }
     }
 }
@@ -699,5 +745,58 @@ kernel void kernel_ctrl_fg_loop_gate_f32(
         const float xv = ((device const float *) (x + t*args.nbx1 + (args.bx ? 0 : b)*args.nbx2))[c];
         const float mv = ((device const float *) (m + t*args.nbm1 + b*args.nbm2))[c];
         ((device float *) (dst + t*args.nb1 + b*args.nb2))[c] = (xv - precise::tanh(sf)*xv) + precise::tanh(sg)*mv;
+    }
+}
+
+// fused (optional REPEAT) + CONCAT(a, b, dim=0) + MUL_MAT(W, cat): one threadgroup per output row
+kernel void kernel_concat_mul_mv_f32(
+        constant ggml_metal_kargs_concat_mul_mv & args,
+        device const char * W,
+        device const char * a,
+        device const char * b,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort3  ntg3[[threads_per_threadgroup]]) {
+    const ushort ntg = ntg3.x;
+    const int r  = tgpig.x;
+    const int t  = tgpig.y;
+    const int bi = tgpig.z;
+    const int bw = bi / args.r2;
+
+    const int ea4 = args.Ea / 4;
+    const int eb4 = args.Eb / 4;
+
+    device const float4 * wr = (device const float4 *) (W + bw*args.nbw2 + r*args.nbw1);
+    device const float4 * ar = (device const float4 *) (a + t*args.nba1 + (args.ba ? 0 : bi)*args.nba2);
+    device const float4 * br = (device const float4 *) (b + t*args.nbb1 + bi*args.nbb2);
+
+    float sumf = 0.0f;
+    for (int i = tpitg; i < ea4; i += ntg) {
+        sumf += dot(wr[i], ar[i]);
+    }
+    for (int i = tpitg; i < eb4; i += ntg) {
+        sumf += dot(wr[ea4 + i], br[i]);
+    }
+
+    sumf = simd_sum(sumf);
+
+    if (sgitg == 0) {
+        shmem[tiisg] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) {
+        shmem[sgitg] = sumf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        sumf = simd_sum(shmem[tiisg]);
+        if (tiisg == 0) {
+            ((device float *) (dst + t*args.nb1 + bi*args.nb2))[r] = sumf;
+        }
     }
 }

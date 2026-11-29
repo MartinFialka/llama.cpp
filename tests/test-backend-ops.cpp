@@ -2473,6 +2473,75 @@ struct test_ctrl_fg_loop_gate_fuse : public test_case {
     }
 };
 
+// fused (optional REPEAT) + CONCAT(a, b, dim=0) + MUL_MAT(W, cat)
+struct test_concat_mul_mv_fuse : public test_case {
+    const int64_t Ea, Eb, R, n, B;
+    const bool rep;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONCAT_MUL_MV_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override { return VARS_TO_STR6(Ea, Eb, R, n, B, rep); }
+
+    test_concat_mul_mv_fuse(int64_t Ea = 2304, int64_t Eb = 2304, int64_t R = 64, int64_t n = 1, int64_t B = 3, bool rep = true)
+        : Ea(Ea), Eb(Eb), R(R), n(n), B(B), rep(rep) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * W = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, Ea + Eb, R, B);
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, Ea, n, rep ? 1 : B);
+        ggml_tensor * b = nullptr;
+        if (n == 1) {
+            ggml_tensor * bm = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, Eb, B + 1, n);
+            b = ggml_permute(ctx, ggml_view_3d(ctx, bm, Eb, B, n, bm->nb[1], bm->nb[2], 0), 0, 2, 1, 3);
+        } else {
+            b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, Eb, n, B);
+        }
+        if (rep) {
+            a = ggml_repeat_4d(ctx, a, Ea, n, B, 1);
+        }
+        ggml_tensor * cat = ggml_concat(ctx, a, b, 0);
+        return ggml_mul_mat(ctx, W, cat);
+    }
+};
+
+// fused dual-output DEPTH_MIX + RMS_NORM (mode: 0=direct [E,n_q,T], 1=flat [E,T], 2=permuted [E,1,n_q])
+struct test_depth_mix_rms_norm_fuse : public test_case {
+    const int64_t n_embd, n_q, n_b, n_tok;
+    const int mode;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DEPTH_MIX_RMS_NORM_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override { return VARS_TO_STR5(n_embd, n_q, n_b, n_tok, mode); }
+
+    test_depth_mix_rms_norm_fuse(int64_t n_embd = 2304, int64_t n_q = 4, int64_t n_b = 3, int64_t n_tok = 1, int mode = 0)
+        : n_embd(n_embd), n_q(n_q), n_b(n_b), n_tok(n_tok), mode(mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tok);
+        ggml_tensor * qry = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_q);
+        ggml_tensor * st  = n_b ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_b, n_tok) : nullptr;
+        ggml_tensor * dm  = ggml_depth_mix(ctx, cur, qry, st, 1.0f/sqrtf(n_embd), 1e-6f);
+        ggml_tensor * x   = dm;
+        if (mode == 1) {
+            x = ggml_reshape_2d(ctx, dm, n_embd, n_tok);
+        } else if (mode == 2) {
+            x = ggml_permute(ctx, ggml_view_3d(ctx, dm, n_embd, n_q, n_tok, dm->nb[1], dm->nb[2], 0), 0, 2, 1, 3);
+        }
+        ggml_tensor * rn = ggml_rms_norm(ctx, x, 1e-6f);
+        // verify both outputs of the dual-output kernel (dm and rn)
+        return ggml_add(ctx, rn, x);
+    }
+};
+
 struct test_ink_situ : public test_case {
     const std::array<int64_t, 4> ne_a;
     float beta;
@@ -12490,8 +12559,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ctrl_fg_loop_gate_fuse(2304, 64, n, 3, true));
             test_cases.emplace_back(new test_ctrl_fg_loop_gate_fuse(2304, 64, n, 3, false));
             test_cases.emplace_back(new test_ctrl_fg_loop_gate_fuse(2304, 64, n, 1, false));
+            test_cases.emplace_back(new test_concat_mul_mv_fuse(2304, 2304, 64, n, 3, true));
+            test_cases.emplace_back(new test_concat_mul_mv_fuse(2304, 2304, 64, n, 3, false));
+            test_cases.emplace_back(new test_concat_mul_mv_fuse(2304, 2304, 64, n, 1, false));
         }
         test_cases.emplace_back(new test_ctrl_fg_loop_gate_fuse(256, 32, 3, 3, false));
+        test_cases.emplace_back(new test_concat_mul_mv_fuse(256, 128, 32, 3, 2, true));
+        test_cases.emplace_back(new test_depth_mix_rms_norm_fuse(2304, 4, 3, 1, 0));
+        test_cases.emplace_back(new test_depth_mix_rms_norm_fuse(2304, 4, 5, 2, 0));
+        test_cases.emplace_back(new test_depth_mix_rms_norm_fuse(2304, 1, 3, 1, 1));
+        test_cases.emplace_back(new test_depth_mix_rms_norm_fuse(2304, 1, 0, 2, 1));
+        test_cases.emplace_back(new test_depth_mix_rms_norm_fuse(2304, 3, 3, 1, 2));
         for (int64_t n_q : {1, 3, 4}) {
             for (int64_t n_b : {0, 1, 5}) {
                 for (int64_t n_tok : {1, 3}) {

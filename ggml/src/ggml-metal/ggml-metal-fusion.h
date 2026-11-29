@@ -49,9 +49,12 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SIGMOID_MUL,      // UNARY(SIGMOID) + MUL (gated attention output)
     GGML_METAL_FUSION_MUL_L2_NORM,      // MUL + L2_NORM (scaled L2 clip)
     GGML_METAL_FUSION_MUL_L2_NORM_MUL,  // MUL + L2_NORM + MUL (scaled L2 clip + post scale, e.g. tau)
-    GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI, // MUL_MAT(Q8_0, F32) x N (N in [2, 5]) sharing src1
-    GGML_METAL_FUSION_MUL_MAT_FA_IBIAS,   // MUL_MAT(F32[16, n_bins], F32[16, n_head]) + FLASH_ATTN_EXT (inline ibias)
-    GGML_METAL_FUSION_MUL_MAT_LOOP_GATE,  // MUL_MAT + LOOP_GATE (channel-parallel ctrl_fg + loop_gate)
+    GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI,       // MUL_MAT(Q8_0, F32) x N (N in [2, 5]) sharing src1
+    GGML_METAL_FUSION_MUL_MAT_FA_IBIAS,         // MUL_MAT(F32[16, n_bins], F32[16, n_head]) + FLASH_ATTN_EXT (inline ibias)
+    GGML_METAL_FUSION_MUL_MAT_LOOP_GATE,        // MUL_MAT + LOOP_GATE (channel-parallel ctrl_fg + loop_gate)
+    GGML_METAL_FUSION_CONCAT_MUL_MAT,           // CONCAT(a, b, dim=0) + MUL_MAT(W, cat) (2-input ctrl_down)
+    GGML_METAL_FUSION_REPEAT_CONCAT_MUL_MAT,    // REPEAT(a) + CONCAT(rep, b, dim=0) + MUL_MAT(W, cat) (broadcast 2-input ctrl_down)
+    GGML_METAL_FUSION_DEPTH_MIX_RMS_NORM,       // DEPTH_MIX + RMS_NORM (dual-output depth_mix + rms_norm)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

@@ -405,6 +405,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
 
     ggml_tensor * messages_norm = messages ? ggml_rms_norm(ctx0, messages, 1e-6f) : nullptr;
+    if (messages_norm) {
+        // expand before attn mixed so DEPTH_MIX(messages)+RMS_NORM and REPEAT(xn)+CONCAT+MUL_MAT stay consecutive
+        ggml_build_forward_expand(gf, messages_norm);
+    }
     bool inputs_normed = false;
 
     if (messages && loop->ctrl_down_all && loop->ctrl_fg_all) {
