@@ -3177,16 +3177,14 @@ void kernel_mul_mv_nvfp4_f32_impl(
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
-    const uint64_t offset0 = (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
-    const uint64_t offset1 = r1*args.nb11 + (i12)*args.nb12 + (i13)*args.nb13;
+    const int first_row_clamped = min(first_row, args.ne01 - 1);
+    const int max_dr = max(args.ne01 - 1 - first_row, 0);
 
-    device const block_nvfp4 * ax[NR0];
-    FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const int r = min(first_row + row, args.ne01 - 1);
-        ax[row] = (device const block_nvfp4 *) (src0 + offset0 + r*args.nb01);
-    }
+    const uint64_t offset0 = (uint64_t) first_row_clamped*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset1 = (uint64_t) r1*args.nb11 + (i12)*args.nb12 + (i13)*args.nb13;
 
-    device const float * y = (device const float *) (src1 + offset1);
+    device const block_nvfp4 * x = (device const block_nvfp4 *) (src0 + offset0);
+    device const float       * y = (device const float       *) (src1 + offset1);
 
     const int nb   = args.ne00/QK_NVFP4;
     const int ns01 = args.nb01/args.nb00; // this can be larger than nb for permuted src0 tensors
@@ -3207,7 +3205,8 @@ void kernel_mul_mv_nvfp4_f32_impl(
         }
 
         FOR_UNROLL (short row = 0; row < NR0; row++) {
-            device const block_nvfp4 & xb = ax[row][ib];
+            const int dr = min((int) row, max_dr);
+            device const block_nvfp4 & xb = x[dr*ns01 + ib];
             // a block is 36 bytes, so its scales and quants are 4-byte aligned: word loads, not byte loads
             device const uint32_t * q32 = (device const uint32_t *) (xb.qs + it*(QK_NVFP4_SUB/2));
 

@@ -4493,7 +4493,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             // use a single workgroup and store directly to dst, avoiding idle workgroups,
             // the intermediate temp buffer barrier, and the reduce dispatch
             const int64_t ntg_base = ((ne01 + nqptg - 1)/nqptg)*ne02*ne03;
-            if (ne11_attn <= 1024 && ntg_base >= 24) {
+            const int64_t kv_lim   = ggml_is_quantized(op->src[1]->type)
+                ? 128
+                : (ne00 <= 128 ? 512 : (ne00 <= 256 ? 256 : 128));
+            if (ne11_attn <= kv_lim && ntg_base >= 24) {
                 nwg = 1;
                 nsg = 1;
                 while (nwg*nsg*ncpsg < ne11_attn && nsg < 4) {
