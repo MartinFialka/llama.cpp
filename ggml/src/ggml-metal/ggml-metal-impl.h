@@ -1450,6 +1450,14 @@ typedef struct {
 } ggml_metal_kargs_moe_reduce;
 
 typedef struct {
+    int32_t  ne00; // n_embd
+    int32_t  nc;   // conv width
+    uint64_t nbp1; // past stride along channel
+    uint64_t nbw1; // conv weight stride along channel
+    uint64_t nbs1; // state cell stride along channel
+} ggml_metal_kargs_moe_reduce_conv_add;
+
+typedef struct {
     int32_t nrows;
 } ggml_metal_kargs_fwht;
 

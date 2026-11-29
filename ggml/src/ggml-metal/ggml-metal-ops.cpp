@@ -4899,9 +4899,9 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
             return ggml_metal_op_snake_fused(ctx, idx);
         }
 
-        // MoE output reduction: experts * weights -> weighted sum
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_REDUCE) {
-            ctx->count_fusions(fusion);
+        // MoE output reduction: experts * weights -> weighted sum (+ optional short-conv + residual add)
+        if (fusion && (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_REDUCE ||
+                       ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_REDUCE_CONV_ADD)) {
             return ggml_metal_op_moe_reduce(ctx, idx);
         }
 
@@ -6869,7 +6869,8 @@ int ggml_metal_op_moe_reduce(ggml_metal_op_t ctx, int idx) {
 
     int n_fuse = 1;
     const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
-    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_MOE_REDUCE) {
+    if (!fusion || (ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_MOE_REDUCE &&
+                    ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_MOE_REDUCE_CONV_ADD)) {
         return 1;
     }
 
@@ -6877,6 +6878,54 @@ int ggml_metal_op_moe_reduce(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * experts = mul->src[0];
     ggml_tensor * weights = mul->src[1];
     ggml_tensor * dst     = ctx->node(idx + n_fuse - 1);
+
+    if (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_REDUCE_CONV_ADD) {
+        ggml_tensor * cat  = ctx->node(idx + n_fuse - 4);
+        ggml_tensor * cpy  = ctx->node(idx + n_fuse - 3);
+        ggml_tensor * conv = ctx->node(idx + n_fuse - 2);
+        ggml_tensor * add  = dst;
+
+        ggml_tensor * past = cat->src[0];
+        ggml_tensor * w    = conv->src[1];
+        ggml_tensor * cell = cpy->src[1];
+        const int32_t nc   = (int32_t) w->ne[0];
+
+        const bool src0_is_conv = add->src[0] == conv || add->src[0]->view_src == conv;
+        ggml_tensor * res = src0_is_conv ? add->src[1] : add->src[0];
+
+        ggml_metal_kargs_moe_reduce_conv_add args = {
+            /*.ne00 =*/ (int32_t) experts->ne[0],
+            /*.nc   =*/ nc,
+            /*.nbp1 =*/ past->nb[1],
+            /*.nbw1 =*/ w->nb[1],
+            /*.nbs1 =*/ (uint64_t) (nc - 1) * sizeof(float),
+        };
+
+        auto pipeline = ggml_metal_library_get_pipeline_moe_reduce_conv_add(lib, (int32_t) experts->ne[1]);
+
+        const int nth = std::min(64, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+        const int n_col_tiles = (args.ne00 + nth - 1) / nth;
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(experts), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(weights), 2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(past),    3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),       4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cell),    5);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),     6);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),     7);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (uint32_t) n_col_tiles, 1, 1, nth, 1, 1);
+
+        ctx->count_fusions(fusion);
+
+        if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+            GGML_LOG_DEBUG("%s: fuse: MOE_REDUCE_CONV_ADD\n", __func__);
+        }
+
+        return n_fuse;
+    }
 
     ggml_metal_kargs_moe_reduce args = {
         /*.ne00 =*/ (int32_t) experts->ne[0],

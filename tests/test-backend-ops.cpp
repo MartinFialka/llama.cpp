@@ -2573,6 +2573,61 @@ struct test_ink_situ : public test_case {
     }
 };
 
+struct test_ink_moe_reduce_conv_add : public test_case {
+    const int64_t n_embd;
+    const int64_t n_expert_used;
+    const int64_t nc;
+    const bool in_place;
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_expert_used, nc, in_place);
+    }
+
+    test_ink_moe_reduce_conv_add(
+            int64_t n_embd = 2304,
+            int64_t n_expert_used = 8,
+            int64_t nc = 4,
+            bool in_place = true)
+        : n_embd(n_embd), n_expert_used(n_expert_used), nc(nc), in_place(in_place) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * experts = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_expert_used, 1);
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert_used, 1);
+        ggml_tensor * state   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (nc - 1) * n_embd, 1);
+        ggml_tensor * state_w = in_place ? state : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (nc - 1) * n_embd, 1);
+        ggml_tensor * conv_w  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, n_embd);
+        ggml_tensor * res     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
+
+        ggml_tensor * weighted = ggml_mul(ctx, experts, weights);
+        ggml_tensor * views[8] = { nullptr };
+        for (int64_t i = 0; i < n_expert_used; ++i) {
+            views[i] = ggml_view_2d(ctx, weighted, n_embd, 1, weighted->nb[2], i * weighted->nb[1]);
+        }
+        ggml_tensor * moe_out = views[0];
+        for (int64_t i = 1; i < n_expert_used; ++i) {
+            moe_out = ggml_add(ctx, moe_out, views[i]);
+        }
+
+        ggml_tensor * past = ggml_reshape_3d(ctx, state, nc - 1, n_embd, 1);
+        ggml_tensor * inp  = ggml_transpose(ctx, ggml_reshape_3d(ctx, moe_out, n_embd, 1, 1));
+        ggml_tensor * cat  = ggml_concat(ctx, past, inp, 0);
+        ggml_tensor * last = ggml_view_3d(ctx, cat, nc - 1, n_embd, 1, cat->nb[1], cat->nb[2], sizeof(float));
+        ggml_tensor * cpy  = ggml_cpy(ctx, last, state_w);
+        ggml_tensor * conv = ggml_ssm_conv(ctx, cat, conv_w);
+        ggml_tensor * out  = ggml_add(ctx, res, ggml_reshape_2d(ctx, conv, n_embd, 1));
+
+        ggml_tensor * flat_st  = ggml_reshape_1d(ctx, cpy, (nc - 1) * n_embd);
+        ggml_tensor * flat_out = ggml_reshape_1d(ctx, out, n_embd);
+        return ggml_concat(ctx, flat_st, flat_out, 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -1.0f, 1.0f);
+        }
+    }
+};
+
 struct test_swiglu_oai : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne_a;
@@ -12581,6 +12636,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_ink_situ({1152, 8, 2, 1}, 4.0f, 0.0f));
         test_cases.emplace_back(new test_ink_situ({64, 3, 5, 1}, 2.5f, 7.0f));
         test_cases.emplace_back(new test_ink_situ({1152, 8, 2, 1}, 4.0f, 25.0f, true));
+        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(2304, 8, 4, true));
+        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(2304, 8, 4, false));
+        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(131,  4, 4, true));
+        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(64,   2, 3, false));
         for (float eps : {22.627417f, 8.0f}) {
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, {128, 24, 2, 1}, eps));
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, {128, 8, 2, 1}, eps));

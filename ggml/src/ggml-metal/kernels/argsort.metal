@@ -592,3 +592,49 @@ kernel void kernel_moe_reduce_f32(
     }
     dst[token * args.ne00 + col] = sum;
 }
+
+// fused MoE expert weighting + reduction + trailing short-conv state update + residual add (n_tokens == 1).
+kernel void kernel_moe_reduce_conv_add_f32(
+        constant   ggml_metal_kargs_moe_reduce_conv_add & args,
+        device const float * experts,
+        device const float * weights,
+        device const char  * past,
+        device const char  * conv_w,
+        device       char  * state,
+        device const float * res,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int64_t col = (int64_t) tgpig.x * ntg.x + tpitg.x;
+    if (col >= args.ne00) {
+        return;
+    }
+
+    const int n_expert_used = FC_moe_reduce_n_expert_used;
+
+    float sum = 0.0f;
+    FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
+        sum += experts[col + e * args.ne00] * weights[e];
+    }
+
+    device const float * p  = (device const float *) (past   + (uint64_t) col * args.nbp1);
+    device const float * wc = (device const float *) (conv_w + (uint64_t) col * args.nbw1);
+    device       float * st = (device       float *) (state  + (uint64_t) col * args.nbs1);
+
+    float win[8];
+    for (int k = 0; k < args.nc - 1; ++k) {
+        win[k] = p[k];
+    }
+    win[args.nc - 1] = sum;
+
+    float y_conv = 0.0f;
+    for (int k = 0; k < args.nc; ++k) {
+        y_conv += win[k] * wc[k];
+    }
+    for (int k = 0; k < args.nc - 1; ++k) {
+        st[k] = win[k + 1];
+    }
+
+    dst[col] = y_conv + res[col];
+}
