@@ -367,6 +367,7 @@ struct common_params_speculative_draft {
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
+    bool threads_set = false; // -td / -tbd given: keep them, see common_speculative_size_block_threads
 
     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
 
@@ -719,6 +720,7 @@ struct common_params {
 
     // UI configs
     bool ui = true;
+    bool ui_agent = false; // agent mode in Llama Chat, no server tools and no MCP proxy
     bool ui_mcp_proxy = false;
     bool ui_mcp_proxy_allow_private_urls = false; // allow the MCP CORS proxy to reach local or private addresses
     std::string ui_config_json;

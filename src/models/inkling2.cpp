@@ -23,6 +23,28 @@ static bool inkling2_banded_causal_enabled() {
     return enabled;
 }
 
+// ubatches of 2 to this many tokens over at most n_kv_dense_max cells take the dense attention with the indexed
+// relative bias (one FA tile kernel), not the banded op and its merge. On a B200 the dense path is faster for 2 to 8
+// tokens up to 128K cells; 16 tokens lose from 64K cells. LLAMA_INKLING_DENSE_NMAX and LLAMA_INKLING_DENSE_KV_MAX
+// override them (for sweeps; NMAX=1 restores the banded path for every ubatch of 2+ tokens)
+static constexpr int64_t n_tokens_dense_max = 8;
+static constexpr int64_t n_kv_dense_max     = INT64_MAX;
+
+static int64_t inkling2_env_i64(const char * name, int64_t def) {
+    const char * env = getenv(name);
+    return env == nullptr ? def : std::max<int64_t>(0, atoll(env));
+}
+
+static int64_t inkling2_dense_n_max() {
+    static const int64_t v = inkling2_env_i64("LLAMA_INKLING_DENSE_NMAX", n_tokens_dense_max);
+    return v;
+}
+
+static int64_t inkling2_dense_kv_max() {
+    static const int64_t v = inkling2_env_i64("LLAMA_INKLING_DENSE_KV_MAX", n_kv_dense_max);
+    return v;
+}
+
 static int inkling2_banded_pos_mode() {
     static const int mode = [] {
         const char * env = getenv("LLAMA_INKLING_BANDED_POS");
@@ -129,7 +151,7 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     output           = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab_padded}, 0);
     prec_policy.set_acc(output, GGML_PREC_F32);
     output_norm      = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,      "weight"), {n_embd}, 0);
-    output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, 0);
+    output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, TENSOR_NO_SCALE);
 
     for (int i = 0; i < n_layer_phys(); ++i) {
         auto & layer = layers[i];
@@ -152,7 +174,7 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
 
         // relative-position bias
         layer.attn_rel      = create_tensor(tn(LLM_TENSOR_ATTN_REL,      "weight", i), {n_embd, n_rel*n_head}, 0);
-        layer.attn_rel_bias = create_tensor(tn(LLM_TENSOR_ATTN_REL_BIAS, "weight", i), {n_rel, n_extent}, 0);
+        layer.attn_rel_bias = create_tensor(tn(LLM_TENSOR_ATTN_REL_BIAS, "weight", i), {n_rel, n_extent}, TENSOR_NO_SCALE);
         layer.attn_rel_clip = create_tensor(tn(LLM_TENSOR_ATTN_REL_CLIP, "weight", i), {n_rel, n_head}, 0);
 
         // short convolutions
@@ -174,9 +196,9 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
 
         // block attention residuals
         if (i > 0) {
-            layer.attn_res_query = create_tensor(tn(LLM_TENSOR_ATTN_RES_QUERY, "weight", i), {n_embd, hparams.is_swa(i) ? 1 : 3}, 0);
+            layer.attn_res_query = create_tensor(tn(LLM_TENSOR_ATTN_RES_QUERY, "weight", i), {n_embd, hparams.is_swa(i) ? 1 : 3}, TENSOR_NO_SCALE);
         }
-        layer.ffn_res_query = create_tensor(tn(LLM_TENSOR_FFN_RES_QUERY, "weight", i), {n_embd}, 0);
+        layer.ffn_res_query = create_tensor(tn(LLM_TENSOR_FFN_RES_QUERY, "weight", i), {n_embd}, TENSOR_NO_SCALE);
 
         // MoE
         layer.ffn_norm         = create_tensor(tn(LLM_TENSOR_FFN_NORM,         "weight", i), {n_embd}, 0);
@@ -270,6 +292,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     // the inputs first, so that the conv chain from the concat to the scale is consecutive in the graph
     ggml_build_forward_expand(gf, cur);
+    // add the taps input first and the result right after the state store, so the conv ops are consecutive and backends can fuse them
     if (dynamic) {
         ggml_build_forward_expand(gf, dynamic);
     }
@@ -304,7 +327,10 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         }
     }
 
-    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    ggml_build_forward_expand(gf, out);
+
+    return out;
 }
 
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
@@ -375,10 +401,16 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     const auto * base = attn->mctx->get_base();
     const ggml_type tk = base->type_k();
     const ggml_type tv = base->type_v();
-    decode_banded = n_tokens == 1 && cparams.n_seq_max == 1 && (tk == tv ?
+    const bool kv_converted = tk == tv ?
         tk == GGML_TYPE_Q4_1 || tk == GGML_TYPE_Q5_0 || tk == GGML_TYPE_Q5_1 :
-        tk == GGML_TYPE_Q8_0 && (tv == GGML_TYPE_Q4_0 || tv == GGML_TYPE_F16));
-    inp->banded     = cparams.flash_attn && (n_tokens > 1 || decode_banded);
+        tk == GGML_TYPE_Q8_0 && (tv == GGML_TYPE_Q4_0 || tv == GGML_TYPE_F16);
+    decode_banded = n_tokens == 1 && cparams.n_seq_max == 1 && kv_converted;
+    // a few-token ubatch (speculative verify, prompt tails) over a short enough cache stays dense too: the FA tile
+    // kernel with the indexed bias beats the banded op plus its merge there. n_kv is part of can_reuse(), so a reused
+    // graph made the same choice
+    const bool small_dense = n_tokens > 1 && n_tokens <= inkling2_dense_n_max() && !kv_converted &&
+        (int64_t) base->get_n_kv() <= inkling2_dense_kv_max();
+    inp->banded     = cparams.flash_attn && ((n_tokens > 1 && !small_dense) || decode_banded);
     inp->banded_pad = n_tokens <= n_tokens_banded_min;
     // the cells of several sequences, or of a wrapped cache, are not the positions: the banded attention then
     // takes the distances from the positions of the cells and the queries; disabled, those ubatches are dense
@@ -391,34 +423,6 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     };
     // that decode step keeps the small SWA view dense, in the reserve too
     inp->banded_swa_dense = decode_banded;
-    for (int i = 0; i < (decode_banded ? 1 : 2) && inp->banded; ++i) {
-        // without the positions a ubatch of several sequences is dense at runtime, so the reserved worst case
-        // (a ubatch of every sequence) is dense too, else the dense graph outgrows the reserved buffer
-        bool use_pos = false;
-        inp->n_kv_banded[i] = inp->get_n_kv_banded(i ? attn->mctx->get_swa() : base, ubatch, use_pos);
-        if (use_pos) {
-            k_pos(i);
-        }
-    }
-    // the reserve graph: the cache offers the banded path for a ubatch of placeholder positions (all 0),
-    // while at runtime it does so only for consecutive ones
-    if (inp->n_kv_banded[0] > 0 && n_tokens > 1 && ubatch.pos[0] == ubatch.pos[n_tokens - 1]) {
-        if (inp->banded_pos) {
-            // a gap, several sequences or a wrapped SWA cache take the positions at runtime: reserve that graph,
-            // it holds the contiguous one
-            for (int i = 0; i < 2; ++i) {
-                if (!inp->self_k_pos[i]) {
-                    inp->n_kv_banded[i] = (i ? attn->mctx->get_swa() : base)->get_n_kv();
-                    k_pos(i);
-                }
-            }
-        } else {
-            // without the positions a cache whose cells are not the positions is dense: a wrapped SWA cache,
-            // a sequence that does not start at cell 0
-            inp->n_kv_banded[0] = 0;
-            inp->n_kv_banded[1] = 0;
-        }
-    }
     // the causal attention without a mask (below) runs on the CUDA and CPU kernels only
     bool causal_devs = true;
     for (uint32_t il = 0; il < hparams.n_layer() && causal_devs; ++il) {
@@ -431,12 +435,14 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     }
     const bool causal_ok = inp->banded && cparams.n_seq_max == 1 && cparams.causal_attn && n_tokens <= 65535 &&
         causal_devs && inkling2_banded_causal_enabled();
-    // a padded span of 2 or more tokens (drafts, prompt tails) of the full-attention cache takes the positions when the
-    // causal attention applies: it then needs neither the shift table nor the n_kv x n_tokens mask, which the reserve graph
-    // (a full ubatch, causal) does not hold, so the first such span would grow the compute buffers
-    if (causal_ok && inp->banded_pad && n_tokens > 1 && inp->banded_pos != 0 && inp->n_kv_banded[0] > 0 && !inp->self_k_pos[0]) {
-        inp->n_kv_banded[0] = base->get_n_kv();
-        k_pos(0);
+    inp->banded_causal_ok = causal_ok;
+    // the cells of each cache and whether they take the positions, the decision can_reuse() repeats
+    bool use_pos[2];
+    inp->get_n_kv_banded(attn->mctx, ubatch, inp->n_kv_banded, use_pos);
+    for (int i = 0; i < 2; ++i) {
+        if (use_pos[i]) {
+            k_pos(i);
+        }
     }
     // the band of a padded span is shifted by the padding; with the positions the distances need no shift
     for (int i = 0; i < 2 && inp->banded_pad; ++i) {
@@ -467,6 +473,8 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     tau = ggml_scale_bias(ctx0, ggml_cast(ctx0, inp_pos, GGML_TYPE_F32), 1.0f, 1.0f);
     tau = ggml_log(ctx0, ggml_clamp(ctx0, ggml_scale(ctx0, tau, 1.0f/hparams.n_log_scale_floor), 1.0f, INFINITY));
     tau = ggml_reshape_3d(ctx0, ggml_scale_bias(ctx0, tau, hparams.f_log_scale_alpha, 1.0f), 1, 1, n_tokens);
+    // not expanded here: as the first nodes of the graph, before any weight, the scheduler would run this chain on the
+    // CPU every ubatch (next to the CPU embedding lookup); expanded at the first full-attention layer it stays on the GPU
 
     ggml_tensor * cur = build_inp_embd(model.tok_embd);
 
@@ -570,11 +578,6 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
 
-        ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
-
-        const int64_t n_stream = (is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw)->ne[3];
-        const int64_t n_kv     = rel_pos->ne[0];
-
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
         if (use_banded(il, is_swa)) {
@@ -654,7 +657,6 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
             // per-query sink t: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s)))
             table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
-            table = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
 
             // zero sinks, filled once per graph and layer device
             ggml_tensor *& zero = clip_limits[{ { model.dev_layer(il), -n_head }, 0.0f }];
@@ -663,7 +665,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             }
             sinks = zero;
 
-            // dense bias is n_kv x n_tokens x n_head: chunk query rows past the budget
+            // the bias is n_kv x n_tokens x n_head wherever it is made dense: chunk query rows past the budget
+            const int64_t n_stream     = (is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw)->ne[3];
+            const int64_t n_kv         = (is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos)->ne[0];
             const int64_t n_seq_tokens = n_tokens/n_stream;
             // sized for a full cache, and the chunk never shrinks as n_tokens grows, so the graph reserved
             // at load (full cache, full ubatch) has the largest chunk any later ubatch builds
@@ -672,55 +676,36 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             const int64_t n_rows_all = std::max({ int64_t(64), n_kq_bias_max/(n_kv_max*n_head)/64*64,
                     GGML_PAD((n_tokens + n_kq_chunk_max - 1)/n_kq_chunk_max, 64) });
             const int64_t n_rows_max = std::min(n_seq_tokens, (n_rows_all + n_stream - 1)/n_stream);
-            auto rows = [&](ggml_tensor * t, int d, int64_t r0, int64_t nr) {
-                int64_t ne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
-                ne[d] = nr;
-                return ggml_cont(ctx0, ggml_view_4d(ctx0, t, ne[0], ne[1], ne[2], ne[3], t->nb[1], t->nb[2], t->nb[3], r0*t->nb[d]));
-            };
-            // the chunks write their rows into one output made before their biases: outputs that stayed live until
-            // a final concatenation split the region the next chunk's bias reuses, and the buffer grew with each chunk
-            ggml_tensor * out_all = nullptr;
-            if (n_rows_max < n_seq_tokens) {
-                out_all = ggml_cont(ctx0, ggml_reshape_3d(ctx0, Qcur, n_embd_head*n_head, n_seq_tokens, n_stream));
+            if (n_rows_max == n_seq_tokens) {
+                cur = build_attn(inp,
+                        nullptr, nullptr,
+                        Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il);
+            } else {
+                auto rows = [&](ggml_tensor * t, int d, int64_t r0, int64_t nr) {
+                    int64_t ne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
+                    ne[d] = nr;
+                    return ggml_cont(ctx0, ggml_view_4d(ctx0, t, ne[0], ne[1], ne[2], ne[3], t->nb[1], t->nb[2], t->nb[3], r0*t->nb[d]));
+                };
+                // the chunks write their rows into one output made before their biases: outputs that stayed live until
+                // a final concatenation split the region the next chunk's bias reuses, and the buffer grew with each chunk
+                ggml_tensor * out_all = ggml_cont(ctx0, ggml_reshape_3d(ctx0, Qcur, n_embd_head*n_head, n_seq_tokens, n_stream));
                 ggml_build_forward_expand(gf, out_all);
-            }
-            for (int64_t r0 = 0; r0 < n_seq_tokens; r0 += n_rows_max) {
-                const int64_t nr = std::min(n_rows_max, n_seq_tokens - r0);
-                const bool all = nr == n_seq_tokens;
-                ggml_tensor * q_c = Qcur;
-                ggml_tensor * kq_b = nullptr;
-                if (all) {
-                    kq_b = ggml_get_rows(ctx0, table, rel_pos);
-                    kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, nr, n_stream);
-                    kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
-                } else {
-                    q_c = ggml_reshape_3d(ctx0, rows(ggml_reshape_4d(ctx0, Qcur, n_embd_head, n_head, n_seq_tokens, n_stream), 2, r0, nr),
+                for (int64_t r0 = 0; r0 < n_seq_tokens; r0 += n_rows_max) {
+                    const int64_t nr = std::min(n_rows_max, n_seq_tokens - r0);
+                    ggml_tensor * q_c = ggml_reshape_3d(ctx0,
+                            rows(ggml_reshape_4d(ctx0, Qcur, n_embd_head, n_head, n_seq_tokens, n_stream), 2, r0, nr),
                             n_embd_head, n_head, nr*n_stream);
-                    ggml_tensor * table_c = ggml_reshape_4d(ctx0, table, table->ne[0], table->ne[1], n_seq_tokens, n_stream);
-                    table_c = ggml_view_4d(ctx0, table_c, table_c->ne[0], table_c->ne[1], nr, n_stream,
-                            table_c->nb[1], table_c->nb[2], table_c->nb[3], r0*table_c->nb[2]);
-                    ggml_tensor *& rel_pos_dev = inp->self_rel_pos_dev[is_swa];
-                    if (!rel_pos_dev) {
-                        rel_pos_dev = ggml_cont(ctx0, rel_pos);
-                    }
-                    ggml_tensor * rel_pos_c = ggml_view_3d(ctx0, rel_pos_dev, n_kv, nr, n_stream,
-                            rel_pos_dev->nb[1], n_seq_tokens*rel_pos_dev->nb[1], r0*rel_pos_dev->nb[1]);
-                    kq_b = ggml_cont(ctx0, ggml_permute(ctx0, ggml_get_rows(ctx0, table_c, rel_pos_c), 2, 0, 1, 3));
-                }
-                cb(kq_b, "kq_b", il);
+                    ggml_tensor * table_c = ggml_reshape_3d(ctx0,
+                            rows(ggml_reshape_4d(ctx0, table, table->ne[0], table->ne[1], n_seq_tokens, n_stream), 2, r0, nr),
+                            table->ne[0], table->ne[1], nr*n_stream);
 
-                // only the first chunk stores K and V
-                ggml_tensor * out = build_attn(inp,
-                        nullptr, nullptr, nullptr,
-                        q_c, r0 == 0 ? Kcur : nullptr, r0 == 0 ? Vcur : nullptr, kq_b, sinks, 1.0f/sqrtf(n_embd_head), il, r0);
-                if (all) {
-                    cur = out;
-                    break;
+                    // only the first chunk stores K and V
+                    ggml_tensor * out = build_attn(inp,
+                            nullptr, nullptr,
+                            q_c, r0 == 0 ? Kcur : nullptr, r0 == 0 ? Vcur : nullptr, table_c, sinks, 1.0f/sqrtf(n_embd_head), il, r0);
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_3d(ctx0, out, out->ne[0], nr, n_stream),
+                            ggml_view_3d(ctx0, out_all, out_all->ne[0], nr, n_stream, out_all->nb[1], out_all->nb[2], r0*out_all->nb[1])));
                 }
-                ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_3d(ctx0, out, out->ne[0], nr, n_stream),
-                        ggml_view_3d(ctx0, out_all, out_all->ne[0], nr, n_stream, out_all->nb[1], out_all->nb[2], r0*out_all->nb[1])));
-            }
-            if (out_all) {
                 cur = ggml_reshape_2d(ctx0, out_all, out_all->ne[0], n_tokens);
             }
         }
@@ -736,6 +721,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         blocks.push_back(inpSA);
     } else {
         cur = ggml_add(ctx0, inpSA, cur);
+        ggml_build_forward_expand(gf, cur); // right after the conv, so backends can fuse the add into it
     }
 
     ggml_tensor * ffn_inp = cur;
@@ -769,6 +755,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     cb(cur, "ffn_out", il);
 
     cur = ggml_add(ctx0, ffn_inp, cur);
+    ggml_build_forward_expand(gf, cur);
     cb(cur, "l_out", il);
 
     return cur;
