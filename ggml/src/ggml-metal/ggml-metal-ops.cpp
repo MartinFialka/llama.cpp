@@ -81,6 +81,11 @@ struct ggml_metal_op {
         return ggml_graph_node(gf, idxs[i]);
     }
 
+    int32_t node_use_count(int i) const {
+        assert(i >= 0 && i < (int) idxs.size());
+        return ggml_node_get_use_count(gf, idxs[i]);
+    }
+
     // consult the fusion table for the longest pattern starting at i0
     // returns the matching pattern (nullptr if no fusion) and sets *n_out to the number of nodes
     const ggml_metal_fusion * can_fuse(int i0, enum ggml_metal_fusion_mode mode, int * n_out) const {
@@ -576,10 +581,10 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
     return res;
 }
 
-// CONCAT + CPY + SSM_CONV (GGML_METAL_FUSION_CONV_STATE): one thread per channel and sequence slides the conv window
-// over [past, input], writes the conv output and stores the last nc - 1 window values into the state cell; x itself is
-// written too, other nodes may read it (the dynamic taps of the full-attention layers do)
-static int ggml_metal_op_conv_state(ggml_metal_op_t ctx, int idx) {
+// CONCAT + CPY + SSM_CONV (+ optional ADD, or dynamic per-head taps + residual + scale):
+// one thread per channel and sequence slides the conv window over [past, input], writes the conv output,
+// and stores the last nc - 1 window values into the state cell. x writes are elided when x has no external users.
+static int ggml_metal_op_conv_state(ggml_metal_op_t ctx, int idx, ggml_metal_fusion_id fid, int n_fuse) {
     const ggml_tensor * cat  = ctx->node(idx);
     const ggml_tensor * cpy  = ctx->node(idx + 1);
     const ggml_tensor * conv = ctx->node(idx + 2);
@@ -589,23 +594,70 @@ static int ggml_metal_op_conv_state(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * w    = conv->src[1];
     const ggml_tensor * cell = cpy->src[1];
 
+    const bool is_dyn = fid == GGML_METAL_FUSION_CONV_STATE_DYN;
+    const bool is_add = fid == GGML_METAL_FUSION_CONV_STATE_ADD;
+
+    const int32_t expected_cat_uses = is_dyn ? 3 : 2;
+    const bool    write_x           = ctx->node_use_count(idx) != expected_cat_uses;
+
+    const ggml_tensor * dst = conv;
+    const ggml_tensor * dyn = past; // dummy buffer when !is_dyn
+    const ggml_tensor * res = past; // dummy buffer when !is_add
+
+    int32_t  head_dim = 1;
+    float    scale    = 1.0f;
+    uint64_t nb1      = conv->nb[1];
+    uint64_t nb2      = conv->nb[2];
+    uint64_t nbd1     = 0;
+    uint64_t nbd2     = 0;
+    uint64_t nbr1     = 0;
+
+    if (is_dyn) {
+        const ggml_tensor * xt   = ctx->node(idx + 3);
+        const ggml_tensor * mul0 = ctx->node(idx + 4);
+        const ggml_tensor * win0 = mul0->src[0]->view_src == xt ? mul0->src[0] : mul0->src[1];
+        const ggml_tensor * tap0 = win0 == mul0->src[0] ? mul0->src[1] : mul0->src[0];
+        const ggml_tensor * sc   = ctx->node(idx + n_fuse - 1);
+
+        head_dim = (int32_t) win0->ne[0];
+        scale    = ggml_get_op_params_f32(sc, 0);
+        dyn      = tap0;
+        nbd1     = tap0->nb[1];
+        nbd2     = tap0->nb[2];
+        dst      = sc;
+        nb1      = dst->nb[1];
+        nb2      = (uint64_t) inp->ne[0] * dst->nb[1];
+    } else if (is_add) {
+        const ggml_tensor * add_node = ctx->node(idx + 3);
+        res = (add_node->src[0] == conv || add_node->src[0]->view_src == conv) ? add_node->src[1] : add_node->src[0];
+        dst = add_node;
+        nb1 = dst->nb[1];
+        nb2 = (uint64_t) inp->ne[0] * dst->nb[1];
+        nbr1 = res->nb[1];
+    }
+
     ggml_metal_kargs_conv_state args = {
-        /*.n_ch =*/ (int32_t) cat->ne[1],
-        /*.n_t  =*/ (int32_t) inp->ne[0],
-        /*.nbp1 =*/ past->nb[1],
-        /*.nbp2 =*/ past->nb[2],
-        /*.nbi0 =*/ inp->nb[0],
-        /*.nbi1 =*/ inp->nb[1],
-        /*.nbi2 =*/ inp->nb[2],
-        /*.nbw1 =*/ w->nb[1],
-        /*.nb1  =*/ conv->nb[1],
-        /*.nb2  =*/ conv->nb[2],
-        /*.nbs1 =*/ cell->nb[1],
-        /*.nbx1 =*/ cat->nb[1],
-        /*.nbx2 =*/ cat->nb[2],
+        /*.n_ch     =*/ (int32_t) cat->ne[1],
+        /*.n_t      =*/ (int32_t) inp->ne[0],
+        /*.head_dim =*/ head_dim,
+        /*.scale    =*/ scale,
+        /*.nbp1     =*/ past->nb[1],
+        /*.nbp2     =*/ past->nb[2],
+        /*.nbi0     =*/ inp->nb[0],
+        /*.nbi1     =*/ inp->nb[1],
+        /*.nbi2     =*/ inp->nb[2],
+        /*.nbw1     =*/ w->nb[1],
+        /*.nb1      =*/ nb1,
+        /*.nb2      =*/ nb2,
+        /*.nbs1     =*/ cell->nb[1],
+        /*.nbx1     =*/ cat->nb[1],
+        /*.nbx2     =*/ cat->nb[2],
+        /*.nbd1     =*/ nbd1,
+        /*.nbd2     =*/ nbd2,
+        /*.nbr1     =*/ nbr1,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_conv_state(ctx->lib, (int32_t) w->ne[0]);
+    auto pipeline = ggml_metal_library_get_pipeline_conv_state(ctx->lib, (int32_t) w->ne[0], write_x, is_dyn, is_add);
 
     ggml_metal_encoder_t enc = ctx->enc;
     ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -613,14 +665,16 @@ static int ggml_metal_op_conv_state(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(past), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(inp),  2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),    3);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(conv), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),  4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cell), 5);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cat),  6);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dyn),  7);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),  8);
 
     const int nth = 256;
     ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_ch + nth - 1)/nth, cat->ne[2], 1, nth, 1, 1);
 
-    return 3;
+    return n_fuse;
 }
 
 int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
@@ -632,9 +686,14 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
     if (ctx->use_fusion()) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_CONV_STATE) {
-            ctx->count_fusions(fusion);
-            return ggml_metal_op_conv_state(ctx, idx);
+        if (fusion) {
+            const ggml_metal_fusion_id fid = ggml_metal_fusion_get_id(fusion);
+            if (fid == GGML_METAL_FUSION_CONV_STATE ||
+                fid == GGML_METAL_FUSION_CONV_STATE_ADD ||
+                fid == GGML_METAL_FUSION_CONV_STATE_DYN) {
+                ctx->count_fusions(fusion);
+                return ggml_metal_op_conv_state(ctx, idx, fid, n);
+            }
         }
     }
 
