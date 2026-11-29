@@ -69,6 +69,35 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
     }
 }
 
+void llama_model_inkling2_loop::post_load_data() {
+    llama_model_inkling2::post_load_data();
+
+    const int64_t n_in  = 2*hparams.n_embd;
+    const int64_t rank  = gate_rank;
+    const size_t  n_mat = (size_t) n_in*rank;
+
+    for (auto & l : loop_layers) {
+        bool ok = true;
+        for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
+            for (ggml_tensor * t : { l.ctrl_down[c], l.ctrl_gain[c], l.ctrl_forget[c] }) {
+                ok = ok && t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t);
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        std::vector<float> down(LOOP_CTRL_COUNT*n_mat);
+        std::vector<float> fg(LOOP_CTRL_COUNT*n_mat);
+        for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
+            ggml_backend_tensor_get(l.ctrl_down[c],   down.data() + c*n_mat,           0, ggml_nbytes(l.ctrl_down[c]));
+            ggml_backend_tensor_get(l.ctrl_forget[c], fg.data()   + c*n_mat,           0, ggml_nbytes(l.ctrl_forget[c]));
+            ggml_backend_tensor_get(l.ctrl_gain[c],   fg.data()   + c*n_mat + n_mat/2, 0, ggml_nbytes(l.ctrl_gain[c]));
+        }
+        l.ctrl_down_all = new_derived_weight(l.ctrl_down[0],   GGML_TYPE_F32, n_in, rank, LOOP_CTRL_COUNT, down.data());
+        l.ctrl_fg_all   = new_derived_weight(l.ctrl_forget[0], GGML_TYPE_F32, rank, n_in, LOOP_CTRL_COUNT, fg.data());
+    }
+}
+
 std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
