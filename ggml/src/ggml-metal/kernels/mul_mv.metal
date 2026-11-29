@@ -3197,47 +3197,40 @@ void kernel_mul_mv_nvfp4_f32_impl(
     const int nb   = args.ne00/QK_NVFP4;
     const int ns01 = args.nb01/args.nb00; // this can be larger than nb for permuted src0 tensors
 
-    const short ix = tiisg/2;  // 0...15
-    const short it = tiisg%2;  // 0 or 1, each thread takes 2 of the 4 sub-blocks
+    const short ix = tiisg/4;  // 0...7
+    const short it = tiisg%4;  // 0...3, each thread takes 1 of the 4 sub-blocks
 
-    float4 yl[8];
+    float4 yl[4];
     float sumf[NR0]={0.f};
 
-    device const float * yb = y + ix*QK_NVFP4 + it*2*QK_NVFP4_SUB;
+    device const float * yb = y + ix*QK_NVFP4 + it*QK_NVFP4_SUB;
 
-    for (int ib = ix; ib < nb && ib < ns01; ib += 16) {
+    for (int ib = ix; ib < nb && ib < ns01; ib += 8) {
         device const float4 * y4 = (device const float4 *) yb;
 
-        FOR_UNROLL (short i = 0; i < 8; ++i) {
+        FOR_UNROLL (short i = 0; i < 4; ++i) {
             yl[i] = y4[i];
         }
 
         FOR_UNROLL (short row = 0; row < NR0; row++) {
             device const block_nvfp4 & xb = x[row*ns01 + ib];
             // a block is 36 bytes, so its scales and quants are 4-byte aligned: word loads, not byte loads
-            device const uint32_t * q32 = (device const uint32_t *) (xb.qs + 2*it*(QK_NVFP4_SUB/2));
-            const uint32_t sc = *((device const uint32_t *) xb.d) >> (16*it);
+            device const uint32_t * q32 = (device const uint32_t *) (xb.qs + it*(QK_NVFP4_SUB/2));
 
-            float sumq = 0.f;
+            const uint32_t w0 = q32[0]; // quants 0..3: low nibbles are elements 0..3, high 8..11
+            const uint32_t w1 = q32[1]; // quants 4..7: low nibbles are elements 4..7, high 12..15
 
-            FOR_UNROLL (short s = 0; s < 2; ++s) {
-                const uint32_t w0 = q32[2*s + 0]; // quants 0..3: low nibbles are elements 0..3, high 8..11
-                const uint32_t w1 = q32[2*s + 1]; // quants 4..7: low nibbles are elements 4..7, high 12..15
+            float4 acc1 = yl[0]*nvfp4_e2m1x4_scaled( w0       & 0x0F0F0F0Fu);
+            float4 acc2 = yl[1]*nvfp4_e2m1x4_scaled( w1       & 0x0F0F0F0Fu);
+            float4 acc3 = yl[2]*nvfp4_e2m1x4_scaled((w0 >> 4) & 0x0F0F0F0Fu);
+            float4 acc4 = yl[3]*nvfp4_e2m1x4_scaled((w1 >> 4) & 0x0F0F0F0Fu);
 
-                float4 acc1 = yl[4*s + 0]*nvfp4_e2m1x4_scaled( w0       & 0x0F0F0F0Fu);
-                float4 acc2 = yl[4*s + 1]*nvfp4_e2m1x4_scaled( w1       & 0x0F0F0F0Fu);
-                float4 acc3 = yl[4*s + 2]*nvfp4_e2m1x4_scaled((w0 >> 4) & 0x0F0F0F0Fu);
-                float4 acc4 = yl[4*s + 3]*nvfp4_e2m1x4_scaled((w1 >> 4) & 0x0F0F0F0Fu);
+            acc1 = (acc1 + acc3) + (acc2 + acc4);
 
-                acc1 = (acc1 + acc3) + (acc2 + acc4);
-
-                sumq += ue4m3_to_fp32((uint8_t) (sc >> (8*s))) * ((acc1[0] + acc1[1]) + (acc1[2] + acc1[3]));
-            }
-
-            sumf[row] += sumq;
+            sumf[row] += ue4m3_to_fp32(xb.d[it]) * ((acc1[0] + acc1[1]) + (acc1[2] + acc1[3]));
         }
 
-        yb += 16 * QK_NVFP4;
+        yb += 8 * QK_NVFP4;
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
