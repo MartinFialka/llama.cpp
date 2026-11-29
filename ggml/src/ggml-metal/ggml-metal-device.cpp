@@ -2422,6 +2422,40 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_state(ggml_
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_state_kv(
+        ggml_metal_library_t lib,
+        int32_t nc,
+        bool write_x,
+        bool dyn,
+        bool is_l2,
+        bool dst_f16,
+        bool idx_i32) {
+    const char * base = "kernel_conv_state_kv_f32";
+
+    char name[256];
+    snprintf(name, 256, "%s_nc=%d_wx=%d_dyn=%d_l2=%d_f16=%d_i32=%d",
+            base, nc, write_x ? 1 : 0, dyn ? 1 : 0, is_l2 ? 1 : 0, dst_f16 ? 1 : 0, idx_i32 ? 1 : 0);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_bool (cv, false,   FC_SSM_CONV + 1);
+        ggml_metal_cv_set_int32(cv, nc,      FC_SSM_CONV + 2);
+        ggml_metal_cv_set_bool (cv, write_x, FC_SSM_CONV + 3);
+        ggml_metal_cv_set_bool (cv, dyn,     FC_SSM_CONV + 4);
+        ggml_metal_cv_set_bool (cv, false,   FC_SSM_CONV + 5);
+        ggml_metal_cv_set_bool (cv, is_l2,   FC_SSM_CONV + 6);
+        ggml_metal_cv_set_bool (cv, dst_f16, FC_SSM_CONV + 7);
+        ggml_metal_cv_set_bool (cv, idx_i32, FC_SSM_CONV + 8);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+
+    res.smem = 32*sizeof(float);
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_loop_gate(ggml_metal_library_t lib, bool norm) {
     const char * name = norm ? "kernel_loop_gate_f32" : "kernel_loop_gate_nonorm_f32";
 

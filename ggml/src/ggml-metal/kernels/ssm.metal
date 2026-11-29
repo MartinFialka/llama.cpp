@@ -545,3 +545,115 @@ kernel void kernel_conv_state_f32(
         st[k] = win[k];
     }
 }
+
+constant bool FC_conv_state_kv_is_l2   [[function_constant(FC_SSM_CONV + 6)]];
+constant bool FC_conv_state_kv_dst_f16 [[function_constant(FC_SSM_CONV + 7)]];
+constant bool FC_conv_state_kv_idx_i32 [[function_constant(FC_SSM_CONV + 8)]];
+
+// fused short conv + state store + per-head L2/RMS norm + KV-cache set_rows:
+// one threadgroup per (head, sequence); thread d handles channel h*head_dim + d
+kernel void kernel_conv_state_kv_f32(
+        constant ggml_metal_kargs_conv_state_kv & args,
+        device const char * past,
+        device const char * inp,
+        device const char * w,
+        device       char * dst,
+        device       char * state,
+        device       char * x,
+        device const char * dyn,
+        device const char * idxs,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgptg[[simdgroups_per_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int h = tgpig.x;
+    const int s = tgpig.y;
+    const int d = tpitg.x;
+    const int c = h*args.head_dim + d;
+    const bool active = d < args.head_dim;
+
+    const int nc = FC_ssm_conv_nc;
+
+    float win[8];
+    float wc[8];
+    device float * xc = nullptr;
+    if (active) {
+        device const float * p = (device const float *) (past + c*args.nbp1 + s*args.nbp2);
+        xc = FC_conv_state_write_x ? (device float *) (x + c*args.nbx1 + s*args.nbx2) : nullptr;
+        for (int k = 0; k < nc - 1; ++k) {
+            win[k] = p[k];
+            if (FC_conv_state_write_x) {
+                xc[k] = win[k];
+            }
+        }
+        device const float * wp = (device const float *) (w + c*args.nbw1);
+        for (int k = 0; k < nc; ++k) {
+            wc[k] = wp[k];
+        }
+    }
+
+    for (int t = 0; t < args.n_t; ++t) {
+        float val = 0.0f;
+        if (active) {
+            win[nc - 1] = *((device const float *) (inp + t*args.nbi0 + c*args.nbi1 + s*args.nbi2));
+            if (FC_conv_state_write_x) {
+                xc[nc - 1 + t] = win[nc - 1];
+            }
+
+            for (int k = 0; k < nc; ++k) {
+                val += win[k] * wc[k];
+            }
+            if (FC_conv_state_dyn) {
+                device const float * dt = (device const float *) (dyn + (s*args.n_t + t)*args.nbd2 + h*args.nbd1);
+                for (int k = 0; k < nc; ++k) {
+                    val += win[k] * dt[nc - 1 - k];
+                }
+                val = (win[nc - 1] + val) * args.scale;
+            }
+
+            for (int k = 0; k < nc - 1; ++k) {
+                win[k] = win[k + 1];
+            }
+        }
+
+        float sumf = simd_sum(val * val);
+        if (ntg.x > N_SIMDWIDTH) {
+            if (tiisg == 0) {
+                shmem[sgitg] = sumf;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            sumf = simd_sum(tiisg < sgptg ? shmem[tiisg] : 0.0f);
+            if (args.n_t > 1) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        if (active) {
+            const float inv = FC_conv_state_kv_is_l2
+                ? 1.0f / max(sqrt(sumf), args.eps)
+                : rsqrt(sumf / (float) args.head_dim + args.eps);
+            const float out_v = val * inv;
+
+            const int64_t tok = (int64_t) s*args.n_t + t;
+            const int64_t row = FC_conv_state_kv_idx_i32
+                ? (int64_t) *((device const int32_t *) (idxs + tok*args.nb_idx0))
+                :           *((device const int64_t *) (idxs + tok*args.nb_idx0));
+
+            if (FC_conv_state_kv_dst_f16) {
+                ((device half  *) (dst + row*args.nb1))[c] = (half) out_v;
+            } else {
+                ((device float *) (dst + row*args.nb1))[c] = out_v;
+            }
+        }
+    }
+
+    if (active) {
+        device float * st = (device float *) (state + s*args.nbs1) + c*(nc - 1);
+        for (int k = 0; k < nc - 1; ++k) {
+            st[k] = win[k];
+        }
+    }
+}

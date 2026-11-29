@@ -364,6 +364,21 @@ static bool ggml_metal_fusion_check_conv_state(
             ggml_metal_fusion_use_count(gf, s) == 1;
     };
 
+    auto is_sole_view_chain_of = [&](const ggml_tensor * s, const ggml_tensor * base) -> bool {
+        const ggml_tensor * cur = s;
+        while (cur && cur != base) {
+            if ((cur->op != GGML_OP_VIEW && cur->op != GGML_OP_RESHAPE) ||
+                cur->view_offs != 0 || !ggml_is_contiguous(cur) ||
+                ggml_nelements(cur) != ggml_nelements(base) ||
+                (cur->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                ggml_metal_fusion_use_count(gf, cur) != 1) {
+                return false;
+            }
+            cur = cur->view_src;
+        }
+        return cur == base;
+    };
+
     if (fusion->id == GGML_METAL_FUSION_CONV_STATE_ADD) {
         const ggml_tensor * add = nodes[3];
         if ((conv->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_metal_fusion_use_count(gf, conv) != 1) {
@@ -387,9 +402,18 @@ static bool ggml_metal_fusion_check_conv_state(
         return true;
     }
 
-    if (fusion->id == GGML_METAL_FUSION_CONV_STATE_DYN) {
+    const bool is_dyn = fusion->id == GGML_METAL_FUSION_CONV_STATE_DYN ||
+                        fusion->id == GGML_METAL_FUSION_CONV_STATE_DYN_KV;
+    const bool is_kv  = fusion->id == GGML_METAL_FUSION_CONV_STATE_KV ||
+                        fusion->id == GGML_METAL_FUSION_CONV_STATE_DYN_KV;
+
+    int64_t dyn_n_heads = 0;
+    const ggml_tensor * conv_out = conv;
+    int base_ops = 3;
+
+    if (is_dyn) {
         const int n_ops = (int) fusion->ops.size();
-        if (n_ops != 6 + 2*nc) {
+        if (n_ops != (is_kv ? 8 : 6) + 2*nc) {
             return false;
         }
         if ((conv->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_metal_fusion_use_count(gf, conv) != 1) {
@@ -489,6 +513,64 @@ static bool ggml_metal_fusion_check_conv_state(
         if (sc->src[0] != add_res || sc->src[1] != nullptr || sc->type != GGML_TYPE_F32 || !ggml_is_contiguous(sc) ||
                 sc->ne[0] != n_ch || sc->ne[1] != n_t*n_s || sc->ne[2] != 1 || sc->ne[3] != 1 ||
                 ggml_get_op_params_f32(sc, 1) != 0.0f) {
+            return false;
+        }
+
+        dyn_n_heads = n_heads;
+        conv_out    = sc;
+        base_ops    = (int) (6 + 2*nc);
+    }
+
+    if (is_kv) {
+        if ((conv_out->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_metal_fusion_use_count(gf, conv_out) != 1) {
+            return false;
+        }
+
+        const ggml_tensor * norm = nodes[base_ops];
+        const ggml_tensor * sr   = nodes[base_ops + 1];
+
+        if ((norm->op != GGML_OP_L2_NORM && norm->op != GGML_OP_RMS_NORM) || sr->op != GGML_OP_SET_ROWS) {
+            return false;
+        }
+
+        // norm output is elided, so it must have no other consumers and not be a graph output
+        if ((norm->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_metal_fusion_use_count(gf, norm) != 1 ||
+                norm->type != GGML_TYPE_F32 || !ggml_is_contiguous(norm)) {
+            return false;
+        }
+
+        if (!is_sole_view_chain_of(norm->src[0], conv_out)) {
+            return false;
+        }
+
+        const int64_t hd = norm->ne[0];
+        const int64_t nh = norm->ne[1];
+        if (hd <= 0 || hd > 1024 || nh <= 0 || hd*nh != n_ch || norm->ne[2] != n_t*n_s || norm->ne[3] != 1) {
+            return false;
+        }
+        if (is_dyn && nh != dyn_n_heads) {
+            return false;
+        }
+
+        // set_rows reads norm (via a flat 2D view [n_ch, n_t*n_s]) and writes into F16/F32 KV cache
+        const ggml_tensor * sr_src  = sr->src[0];
+        const ggml_tensor * sr_idxs = sr->src[1];
+        if (!sr_src || !sr_idxs || !is_sole_view_chain_of(sr_src, norm)) {
+            return false;
+        }
+        if (sr_src->ne[0] != n_ch || sr_src->ne[1] != n_t*n_s || sr_src->ne[2] != 1 || sr_src->ne[3] != 1) {
+            return false;
+        }
+        if ((sr_idxs->type != GGML_TYPE_I64 && sr_idxs->type != GGML_TYPE_I32) ||
+                sr_idxs->ne[0] != n_t*n_s || sr_idxs->ne[1] != 1 || sr_idxs->ne[2] != 1 || sr_idxs->ne[3] != 1) {
+            return false;
+        }
+        if ((sr->type != GGML_TYPE_F16 && sr->type != GGML_TYPE_F32) ||
+                sr->ne[0] != n_ch || sr->ne[2] != 1 || sr->ne[3] != 1 ||
+                sr->nb[0] != ggml_type_size(sr->type)) {
+            return false;
+        }
+        if (mode == GGML_METAL_FUSION_FULL && (sr->data == nullptr || sr_idxs->data == nullptr)) {
             return false;
         }
 
@@ -1688,6 +1770,8 @@ static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGM
 static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_conv_state       = { GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV };
 static const std::vector<ggml_op> ops_conv_state_add   = { GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_conv_state_kv_l2  = { GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_L2_NORM,  GGML_OP_SET_ROWS };
+static const std::vector<ggml_op> ops_conv_state_kv_rms = { GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_RMS_NORM, GGML_OP_SET_ROWS };
 static const std::vector<ggml_op> ops_conv_state_dyn_2 = {
     GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_CONT,
     GGML_OP_MUL, GGML_OP_ADD,
@@ -1708,6 +1792,48 @@ static const std::vector<ggml_op> ops_conv_state_dyn_4 = {
     GGML_OP_MUL, GGML_OP_ADD,
     GGML_OP_MUL, GGML_OP_ADD,
     GGML_OP_ADD, GGML_OP_SCALE,
+};
+static const std::vector<ggml_op> ops_conv_state_dyn_kv_l2_2 = {
+    GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_CONT,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_L2_NORM, GGML_OP_SET_ROWS,
+};
+static const std::vector<ggml_op> ops_conv_state_dyn_kv_l2_3 = {
+    GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_CONT,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_L2_NORM, GGML_OP_SET_ROWS,
+};
+static const std::vector<ggml_op> ops_conv_state_dyn_kv_l2_4 = {
+    GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_CONT,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_L2_NORM, GGML_OP_SET_ROWS,
+};
+static const std::vector<ggml_op> ops_conv_state_dyn_kv_rms_2 = {
+    GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_CONT,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SET_ROWS,
+};
+static const std::vector<ggml_op> ops_conv_state_dyn_kv_rms_3 = {
+    GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_CONT,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SET_ROWS,
+};
+static const std::vector<ggml_op> ops_conv_state_dyn_kv_rms_4 = {
+    GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_CONT,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SET_ROWS,
 };
 
 static const std::vector<ggml_op> ops_moe_reduce_2 = {
@@ -1810,11 +1936,19 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
-    { GGML_METAL_FUSION_CONV_STATE,       ops_conv_state,       {}, true,  ggml_metal_fusion_check_conv_state },
-    { GGML_METAL_FUSION_CONV_STATE_ADD,   ops_conv_state_add,   {}, true,  ggml_metal_fusion_check_conv_state },
-    { GGML_METAL_FUSION_CONV_STATE_DYN,   ops_conv_state_dyn_2, {}, true,  ggml_metal_fusion_check_conv_state },
-    { GGML_METAL_FUSION_CONV_STATE_DYN,   ops_conv_state_dyn_3, {}, true,  ggml_metal_fusion_check_conv_state },
-    { GGML_METAL_FUSION_CONV_STATE_DYN,   ops_conv_state_dyn_4, {}, true,  ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE,        ops_conv_state,               {}, true,  ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_ADD,    ops_conv_state_add,           {}, true,  ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_KV,     ops_conv_state_kv_l2,         {}, true,  ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_KV,     ops_conv_state_kv_rms,        {}, true,  ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_DYN,    ops_conv_state_dyn_2,         {}, true,  ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_DYN,    ops_conv_state_dyn_3,         {}, true,  ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_DYN,    ops_conv_state_dyn_4,         {}, true,  ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_DYN_KV, ops_conv_state_dyn_kv_l2_2,   {}, true,  ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_DYN_KV, ops_conv_state_dyn_kv_l2_3,   {}, true,  ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_DYN_KV, ops_conv_state_dyn_kv_l2_4,   {}, true,  ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_DYN_KV, ops_conv_state_dyn_kv_rms_2,  {}, true,  ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_DYN_KV, ops_conv_state_dyn_kv_rms_3,  {}, true,  ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_DYN_KV, ops_conv_state_dyn_kv_rms_4,  {}, true,  ggml_metal_fusion_check_conv_state },
 
     { GGML_METAL_FUSION_SIGMOID_MUL,      ops_sigmoid_mul,      {}, false, ggml_metal_fusion_check_sigmoid_mul },
     { GGML_METAL_FUSION_MUL_L2_NORM,           ops_mul_l2_norm,           {},           false, ggml_metal_fusion_check_mul_l2_norm },

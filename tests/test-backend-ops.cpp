@@ -5898,6 +5898,139 @@ struct test_conv_chain_fuse : public test_case {
     }
 };
 
+struct test_conv_state_kv_fuse : public test_case {
+    const int64_t   head_dim;
+    const int64_t   n_head;
+    const int64_t   T;
+    const int64_t   ns;
+    const int64_t   nc;
+    const bool      is_dyn;
+    const bool      is_l2;
+    const ggml_type dst_type;
+    const ggml_type idx_type;
+    const bool      in_place;
+
+    ggml_tensor * store  = nullptr;
+    ggml_tensor * kv_out = nullptr;
+    ggml_tensor * idxs   = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONV_STATE_KV_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { store, kv_out }; }
+
+    std::string vars() override {
+        return VARS_TO_STR6(head_dim, n_head, T, ns, nc, is_dyn) +
+            (is_l2 ? ",l2=1" : ",rms=1") +
+            ",dst=" + ggml_type_name(dst_type) +
+            ",idx=" + ggml_type_name(idx_type) +
+            (in_place ? ",in_place=1" : "");
+    }
+
+    double max_nmse_err() override {
+        return dst_type == GGML_TYPE_F16 ? 1e-4 : 1e-6;
+    }
+
+    test_conv_state_kv_fuse(int64_t head_dim = 128, int64_t n_head = 8, int64_t T = 1, int64_t ns = 1, int64_t nc = 4,
+            bool is_dyn = false, bool is_l2 = true, ggml_type dst_type = GGML_TYPE_F16, ggml_type idx_type = GGML_TYPE_I64,
+            bool in_place = true)
+        : head_dim(head_dim), n_head(n_head), T(T), ns(ns), nc(nc),
+          is_dyn(is_dyn), is_l2(is_l2), dst_type(dst_type), idx_type(idx_type), in_place(in_place) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src) {
+                continue;
+            }
+            if (t == idxs) {
+                const int64_t n = T*ns;
+                if (idx_type == GGML_TYPE_I64) {
+                    std::vector<int64_t> rows(n);
+                    for (int64_t i = 0; i < n; ++i) {
+                        rows[i] = 2 + i*3;
+                    }
+                    ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int64_t));
+                } else {
+                    std::vector<int32_t> rows(n);
+                    for (int64_t i = 0; i < n; ++i) {
+                        rows[i] = (int32_t) (2 + i*3);
+                    }
+                    ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t C      = head_dim * n_head;
+        const int64_t n_cols = nc - 1;
+        const int64_t n_ch   = C + 64;
+        const int64_t kv_sz  = T*ns*4 + 8;
+
+        ggml_tensor * hist = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_cols, n_ch, ns);
+        ggml_set_name(hist, "hist");
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T*ns);
+        ggml_set_name(cur, "cur");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, C);
+        ggml_set_name(w, "w");
+        ggml_tensor * dyn = nullptr;
+        if (is_dyn) {
+            dyn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc*n_head, T*ns);
+            ggml_set_name(dyn, "dyn");
+        }
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, dst_type, C, kv_sz);
+        ggml_set_name(cache, "kv_cache");
+        idxs = ggml_new_tensor_1d(ctx, idx_type, T*ns);
+        ggml_set_name(idxs, "kv_idxs");
+
+        const int64_t size = ns + 2;
+        const size_t  offs = ggml_row_size(GGML_TYPE_F32, n_ch*n_cols) + 32*n_cols*sizeof(float);
+        ggml_tensor * s    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_cols*n_ch, size);
+        ggml_set_name(s, "state");
+
+        ggml_tensor * past = in_place
+            ? ggml_view_3d(ctx, s,    n_cols, C, ns, n_cols*sizeof(float), s->nb[1], offs)
+            : ggml_view_3d(ctx, hist, n_cols, C, ns, hist->nb[1], hist->nb[2], 32*hist->nb[1]);
+        ggml_tensor * x = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, T, ns)), 0);
+
+        ggml_tensor * last = ggml_view_3d(ctx, x, n_cols, C, ns, x->nb[1], x->nb[2], ggml_row_size(x->type, T));
+        ggml_tensor * cell = ggml_view_2d(ctx, s, n_cols*C, ns, s->nb[1], offs);
+        store = ggml_cpy(ctx, last, cell);
+        ggml_set_name(store, "store");
+        if (gf) {
+            ggml_build_forward_expand(gf, store);
+        }
+
+        ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T*ns);
+        if (is_dyn) {
+            ggml_tensor * d3 = ggml_reshape_3d(ctx, dyn, nc, n_head, T*ns);
+            ggml_tensor * xt = ggml_cont(ctx, ggml_transpose(ctx, x));
+            for (int64_t lag = 0; lag < nc; ++lag) {
+                ggml_tensor * tap = ggml_view_4d(ctx, d3, 1, n_head, T, ns, d3->nb[1], d3->nb[2], T*d3->nb[2], lag*d3->nb[0]);
+                ggml_tensor * win = ggml_view_4d(ctx, xt, head_dim, n_head, T, ns, head_dim*xt->nb[0], xt->nb[1], xt->nb[2],
+                        (nc - 1 - lag)*xt->nb[1]);
+                out = ggml_add(ctx, out, ggml_reshape_2d(ctx, ggml_mul(ctx, win, tap), C, T*ns));
+            }
+            out = ggml_scale(ctx, ggml_add(ctx, cur, out), 1.0f/sqrtf(2.0f*nc + 1.0f));
+        }
+
+        ggml_tensor * out3d = ggml_reshape_3d(ctx, out, head_dim, n_head, T*ns);
+        ggml_tensor * normed = is_l2
+            ? ggml_l2_norm(ctx, out3d, 22.627417f)
+            : ggml_rms_norm(ctx, out3d, 1e-6f);
+        ggml_tensor * flat = ggml_view_2d(ctx, normed, C, T*ns, normed->nb[2], 0);
+        kv_out = ggml_set_rows(ctx, cache, flat, idxs);
+        ggml_set_name(kv_out, "kv_out");
+        return kv_out;
+    }
+};
+
 // GGML_OP_CONCAT(conv_state, transpose(x), 0) + optional GGML_OP_CPY(state_out) + GGML_OP_SSM_CONV + optional GGML_OP_UNARY(SILU)
 struct test_ssm_conv_concat_fusion : public test_case {
     const ggml_type type;
@@ -12654,6 +12787,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
         test_cases.emplace_back(new test_conv_chain_fuse(384, 2, 3, 3, 8, 0, true));
+        for (int64_t T : {1, 4}) {
+            for (bool is_dyn : {false, true}) {
+                for (bool is_l2 : {true, false}) {
+                    test_cases.emplace_back(new test_conv_state_kv_fuse(128, 8, T, 1, 4, is_dyn, is_l2, GGML_TYPE_F16, GGML_TYPE_I64, true));
+                }
+            }
+        }
+        test_cases.emplace_back(new test_conv_state_kv_fuse(128, 8, 2, 2, 4, false, true,  GGML_TYPE_F32, GGML_TYPE_I32, false));
+        test_cases.emplace_back(new test_conv_state_kv_fuse(64,  4, 2, 2, 3, true,  false, GGML_TYPE_F16, GGML_TYPE_I64, true));
         test_cases.emplace_back(new test_sigmoid_mul_fuse({3072, 1, 1, 1}));
         test_cases.emplace_back(new test_sigmoid_mul_fuse({3072, 4, 1, 1}));
         test_cases.emplace_back(new test_sigmoid_mul_fuse({127, 3, 1, 1}));

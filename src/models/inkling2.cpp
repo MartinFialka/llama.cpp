@@ -485,8 +485,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
         ggml_build_forward_expand(gf, sinks);
 
-        Kcur = convolve(Kcur, layer.attn_k_conv, k_dyn, state, history, recr, 0);
-        Vcur = convolve(Vcur, layer.attn_v_conv, v_dyn, state, history, recr, n_embd_k_gqa);
+        auto * inp_attn = inp->get_attn();
+        const auto * mctx_kv = is_swa ? inp_attn->mctx->get_swa() : inp_attn->mctx->get_base();
+        const bool store_kv_inline = !cparams.training &&
+            !(is_swa ? inp_attn->self_k_rot_swa[il] : inp_attn->self_k_rot[il]) &&
+            !(is_swa ? inp_attn->self_v_rot_swa[il] : inp_attn->self_v_rot[il]) &&
+            !mctx_kv->get_k_scale(il) && !mctx_kv->get_v_scale(il);
 
         // Q and K leave their clip factor t to the attention scale, R to its derived bias table when there is one
         const auto & rel_tables = static_cast<const llama_model_inkling2 &>(model).rel_bias_padded;
@@ -494,9 +498,23 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * rel_table = rel_it != rel_tables.end() ? rel_it->second : nullptr; // [n_rel, n_extent + 1], times t
         const float kq_scale = hparams.f_qk_clip*hparams.f_qk_clip/sqrtf(n_embd_head);
 
-        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip, true);
-        Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip, true);
+        Kcur = convolve(Kcur, layer.attn_k_conv, k_dyn, state, history, recr, 0);
+        Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr, hparams.f_qk_clip, true);
+        cb(Kcur, "Kcur", il);
+        if (store_kv_inline) {
+            const auto & k_idxs = is_swa ? inp_attn->get_k_idxs_swa() : inp_attn->get_k_idxs();
+            ggml_build_forward_expand(gf, mctx_kv->cpy_k(ctx0, Kcur, k_idxs, il));
+        }
+
+        Vcur = convolve(Vcur, layer.attn_v_conv, v_dyn, state, history, recr, n_embd_k_gqa);
         Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
+        cb(Vcur, "Vcur", il);
+        if (store_kv_inline) {
+            const auto & v_idxs = is_swa ? inp_attn->get_v_idxs_swa() : inp_attn->get_v_idxs();
+            ggml_build_forward_expand(gf, mctx_kv->cpy_v(ctx0, Vcur, v_idxs, il));
+        }
+
+        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip, true);
         Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip, rel_table != nullptr);
 
         if (!is_swa) {
@@ -505,8 +523,6 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
 
         cb(Qcur, "Qcur", il);
-        cb(Kcur, "Kcur", il);
-        cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
 
         ggml_tensor * table = ggml_mul_mat(ctx0, rel_table ? rel_table : ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
@@ -528,7 +544,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         cur = build_attn(inp,
                 nullptr, nullptr,
-                Qcur, Kcur, Vcur, table, sinks, kq_scale, il);
+                Qcur, store_kv_inline ? nullptr : Kcur, store_kv_inline ? nullptr : Vcur, table, sinks, kq_scale, il);
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);

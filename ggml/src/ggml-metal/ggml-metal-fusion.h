@@ -20,7 +20,7 @@ struct ggml_metal_device_props;
 
 // the maximum number of nodes that can be fused in a single kernel
 // (also the maximum length of a packed fusion group during graph optimization)
-#define GGML_METAL_FUSION_MAX 32
+#define GGML_METAL_FUSION_MAX 48
 
 typedef enum ggml_metal_fusion_mode {
     // structural checks for the graph optimizer, which runs before the graph tensors are allocated (weights
@@ -47,6 +47,8 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_CONV_STATE,       // CONCAT + CPY + SSM_CONV (short conv over [state, input] and the state store)
     GGML_METAL_FUSION_CONV_STATE_ADD,   // CONCAT + CPY + SSM_CONV + ADD (short conv + state store + residual add)
     GGML_METAL_FUSION_CONV_STATE_DYN,   // CONCAT + CPY + SSM_CONV + CONT + (MUL + ADD) x nc + ADD + SCALE (dynamic taps + residual + scale)
+    GGML_METAL_FUSION_CONV_STATE_KV,     // CONV_STATE + (L2_NORM|RMS_NORM) + SET_ROWS (K/V conv + norm + KV cache store)
+    GGML_METAL_FUSION_CONV_STATE_DYN_KV, // CONV_STATE_DYN + (L2_NORM|RMS_NORM) + SET_ROWS (dynamic K/V conv + norm + KV cache store)
     GGML_METAL_FUSION_SIGMOID_MUL,      // UNARY(SIGMOID) + MUL (gated attention output)
     GGML_METAL_FUSION_MUL_L2_NORM,      // MUL + L2_NORM (scaled L2 clip)
     GGML_METAL_FUSION_MUL_L2_NORM_MUL,  // MUL + L2_NORM + MUL (scaled L2 clip + post scale, e.g. tau)
