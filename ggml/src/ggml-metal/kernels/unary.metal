@@ -480,3 +480,25 @@ typedef decltype(kernel_geglu_quick<float>) kernel_geglu_quick_t;
 
 template [[host_name("kernel_geglu_quick_f32")]] kernel kernel_geglu_quick_t kernel_geglu_quick<float>;
 template [[host_name("kernel_geglu_quick_f16")]] kernel kernel_geglu_quick_t kernel_geglu_quick<half>;
+
+template <typename T>
+kernel void kernel_sigmoid_mul_impl(
+        constant int64_t & ne,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint tgpig[[threadgroup_position_in_grid]],
+        uint tpitg[[thread_position_in_threadgroup]],
+        uint   ntg[[threads_per_threadgroup]]) {
+    const int64_t i = (int64_t) tgpig * ntg + tpitg;
+    if (i < ne) {
+        const T x0 = ((device const T *) src0)[i];
+        const T x1 = ((device const T *) src1)[i];
+        ((device T *) dst)[i] = x1 * (T(1.0f) / (T(1.0f) + exp(-x0)));
+    }
+}
+
+typedef decltype(kernel_sigmoid_mul_impl<float>) kernel_sigmoid_mul_t;
+
+template [[host_name("kernel_sigmoid_mul_f32")]]   kernel kernel_sigmoid_mul_t kernel_sigmoid_mul_impl<float>;
+template [[host_name("kernel_sigmoid_mul_f32_4")]] kernel kernel_sigmoid_mul_t kernel_sigmoid_mul_impl<float4>;
