@@ -15,6 +15,8 @@ constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EX
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
 constant bool    FC_flash_attn_ext_vec_has_rel    [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
+constant bool    FC_flash_attn_ext_vec_has_ibias  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 8)]];
+constant bool    FC_flash_attn_ext_vec_has_pos    [[function_constant(FC_FLASH_ATTN_EXT_VEC + 9)]];
 constant int32_t FC_flash_attn_ext_vec_rel_type   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 24)]];
 
 // banded relative bias (FLASH_ATTN_EXT_BANDED): rel row of one (head, query), indexed by the distance
@@ -63,6 +65,10 @@ kernel void kernel_flash_attn_ext_vec(
         device       char * dst,
         device const char * idx,
         device const char * rel,
+        device const char * k_pos,
+        device const char * q_pos,
+        device const char * bias_table,
+        device const char * bias_indices,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -421,24 +427,33 @@ kernel void kernel_flash_attn_ext_vec(
                     if (FC_flash_attn_ext_vec_has_rel) {
                         // banded: score = scale*qk + rel[dist] (0 <= dist < ne_r0) + mask, the CPU reference order
                         const int32_t iq = iq1*Q + qq;
+                        const int32_t ik = ic0*C + NE*tx + ty;
 
                         mqk[qq][tx] *= args.scale;
 
-                        if (iq < args.ne01) {
-                            const int32_t d = flash_attn_ext_vec_rel_dist(iq, ic0*C + NE*tx + ty, args.q_off);
+                        if (iq < args.ne01 && ik < args.ne11) {
+                            int64_t d;
+                            if (FC_flash_attn_ext_vec_has_pos) {
+                                const int32_t kp = ((device const int32_t *) k_pos)[(int64_t) iq3*args.ne_kp1 + ik];
+                                const int32_t qp = ((device const int32_t *) q_pos)[(int64_t) iq3*args.ne_qp1 + iq];
+                                d = kp < 0 ? -1 : (int64_t) qp - kp;
+                            } else {
+                                d = flash_attn_ext_vec_rel_dist(iq, ik, args.q_off);
+                            }
 
                             if (d >= 0 && d < args.ne_r0) {
-                                mqk[qq][tx] += flash_attn_ext_vec_rel_load(rel + iq2*args.nb_r1 + iq*args.nb_r2 + iq3*args.nb_r3, d);
+                                mqk[qq][tx] += flash_attn_ext_vec_rel_load(rel + iq2*args.nb_r1 + iq*args.nb_r2 + iq3*args.nb_r3, (int32_t) d);
                             }
                         }
 
                         mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty];
 
                         // the padded keys past ne11 are out of the softmax whatever the band adds (the pad mask is finite)
-                        ss[qq*C + NE*tx + ty] = ic0*C + NE*tx + ty < args.ne11 ? mqk[qq][tx] : -FLT_MAX/2;
+                        ss[qq*C + NE*tx + ty] = ik < args.ne11 ? mqk[qq][tx] : -FLT_MAX/2;
                     } else if (FC_flash_attn_ext_vec_has_mask &&
                        !FC_flash_attn_ext_vec_has_scap &&
-                       !FC_flash_attn_ext_vec_has_bias) {
+                       !FC_flash_attn_ext_vec_has_bias &&
+                       !FC_flash_attn_ext_vec_has_ibias) {
                         ss[qq*C + NE*tx + ty] = fma(mqk[qq][tx], args.scale, (qk_t) sm[qq*C + NE*tx + ty]);
                     } else {
                         mqk[qq][tx] *= args.scale;
@@ -447,10 +462,26 @@ kernel void kernel_flash_attn_ext_vec(
                             mqk[qq][tx] = args.logit_softcap*precise::tanh(mqk[qq][tx]);
                         }
 
+                        qk_t mv = (qk_t) sm[qq*C + NE*tx + ty];
+
+                        if (FC_flash_attn_ext_vec_has_ibias) {
+                            const int32_t iq = iq1*Q + qq;
+                            const int32_t ik = FC_flash_attn_ext_vec_has_sparse
+                                ? spidx[NE*tx + ty]
+                                : ic0*C + NE*tx + ty;
+                            if (iq < args.ne01 && ik >= 0 && ik < args.ne_bi0) {
+                                const int64_t q_flat = (int64_t) iq3*args.ne01 + iq;
+                                const int32_t bin = ((device const int32_t *) bias_indices)[q_flat*args.ne_bi0 + ik];
+                                if (bin >= 0 && bin < args.ne_bt0) {
+                                    mv += ((device const float *) bias_table)[(q_flat*args.ne02 + iq2)*args.ne_bt0 + bin];
+                                }
+                            }
+                        }
+
                         if (FC_flash_attn_ext_vec_has_bias) {
-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty]*slope;
+                            mqk[qq][tx] += mv*slope;
                         } else {
-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty];
+                            mqk[qq][tx] += mv;
                         }
 
                         ss[qq*C + NE*tx + ty] = mqk[qq][tx];

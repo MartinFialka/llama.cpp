@@ -4,6 +4,8 @@ constant bool FC_flash_attn_ext_has_bias  [[function_constant(FC_FLASH_ATTN_EXT 
 constant bool FC_flash_attn_ext_has_scap  [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
 constant bool FC_flash_attn_ext_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
 constant bool FC_flash_attn_ext_has_rel   [[function_constant(FC_FLASH_ATTN_EXT + 5)]];
+constant bool FC_flash_attn_ext_has_ibias [[function_constant(FC_FLASH_ATTN_EXT + 6)]];
+constant bool FC_flash_attn_ext_has_pos   [[function_constant(FC_FLASH_ATTN_EXT + 7)]];
 
 constant bool FC_flash_attn_ext_bc_mask [[function_constant(FC_FLASH_ATTN_EXT + 10)]];
 
@@ -58,6 +60,10 @@ void kernel_flash_attn_ext_impl(
         device const char * blk,
         device       char * dst,
         device const char * rel,
+        device const char * k_pos,
+        device const char * q_pos,
+        device const char * bias_table,
+        device const char * bias_indices,
         threadgroup  half * shmem_f16,
         uint3   tgpig,
         ushort  tiisg,
@@ -437,30 +443,80 @@ void kernel_flash_attn_ext_impl(
                     s2 = args.logit_softcap*precise::tanh(s2);
                 }
 
-                // banded: the distance of column ic0*C + 2*tiisg is d0, of the next column d0 - 1
+                // banded: add rel[dist] to the scores for 0 <= dist < ne_r0
                 if (FC_flash_attn_ext_has_rel) {
-                    const int32_t dmax = iq1 + j + args.q_off - ic0*C;
+                    if (FC_flash_attn_ext_has_pos) {
+                        const int32_t iq = iq1 + j;
+                        if (iq < args.ne01) {
+                            device const char * pr = rel + iq2*args.nb_r1 + iq*args.nb_r2 + iq3*args.nb_r3;
+                            const int32_t qp = ((device const int32_t *) q_pos)[(int64_t) iq3*args.ne_qp1 + iq];
+                            device const int32_t * pkp = (device const int32_t *) k_pos + (int64_t) iq3*args.ne_kp1;
+                            const int32_t ik = ic0*C + 2*tiisg;
 
-                    if (iq1 + j < args.ne01 && dmax >= 0 && dmax - (C - 1) < args.ne_r0) {
-                        device const char * pr = rel + iq2*args.nb_r1 + (iq1 + j)*args.nb_r2 + iq3*args.nb_r3;
-
-                        const int32_t d0 = dmax - 2*tiisg;
-
-                        if (d0 >= 0 && d0 < args.ne_r0) {
-                            s2[0] += flash_attn_ext_rel_load(pr, d0);
+                            if (ik < args.ne11) {
+                                const int32_t kp0 = pkp[ik];
+                                const int64_t d0  = kp0 < 0 ? -1 : (int64_t) qp - kp0;
+                                if (d0 >= 0 && d0 < args.ne_r0) {
+                                    s2[0] += flash_attn_ext_rel_load(pr, (int32_t) d0);
+                                }
+                            }
+                            if (ik + 1 < args.ne11) {
+                                const int32_t kp1 = pkp[ik + 1];
+                                const int64_t d1  = kp1 < 0 ? -1 : (int64_t) qp - kp1;
+                                if (d1 >= 0 && d1 < args.ne_r0) {
+                                    s2[1] += flash_attn_ext_rel_load(pr, (int32_t) d1);
+                                }
+                            }
                         }
-                        if (d0 >= 1 && d0 - 1 < args.ne_r0) {
-                            s2[1] += flash_attn_ext_rel_load(pr, d0 - 1);
+                    } else {
+                        const int32_t dmax = iq1 + j + args.q_off - ic0*C;
+
+                        if (iq1 + j < args.ne01 && dmax >= 0 && dmax - (C - 1) < args.ne_r0) {
+                            device const char * pr = rel + iq2*args.nb_r1 + (iq1 + j)*args.nb_r2 + iq3*args.nb_r3;
+
+                            const int32_t d0 = dmax - 2*tiisg;
+
+                            if (d0 >= 0 && d0 < args.ne_r0) {
+                                s2[0] += flash_attn_ext_rel_load(pr, d0);
+                            }
+                            if (d0 >= 1 && d0 - 1 < args.ne_r0) {
+                                s2[1] += flash_attn_ext_rel_load(pr, d0 - 1);
+                            }
                         }
                     }
                 }
 
-                // mqk = mqk + slope*mask
-                if (blk_cur != 2) {
+                // mqk = mqk + slope*(mask + indexed_bias)
+                if (blk_cur != 2 || FC_flash_attn_ext_has_ibias) {
+                    s2_t m2 = blk_cur != 2 ? s2_t(sm2[j*SH + tiisg]) : s2_t(0.0f);
+
+                    if (FC_flash_attn_ext_has_ibias) {
+                        const int32_t iq = iq1 + j;
+                        const int32_t ik = ic0*C + 2*tiisg;
+                        if (iq < args.ne01) {
+                            const int64_t q_flat = (int64_t) iq3*args.ne01 + iq;
+                            device const int32_t * pbi = (device const int32_t *) bias_indices + q_flat*args.ne_bi0;
+                            device const float   * pbt = (device const float   *) bias_table   + (q_flat*args.ne02 + iq2)*args.ne_bt0;
+
+                            if (ik < args.ne_bi0) {
+                                const int32_t b0 = pbi[ik];
+                                if (b0 >= 0 && b0 < args.ne_bt0) {
+                                    m2[0] += pbt[b0];
+                                }
+                            }
+                            if (ik + 1 < args.ne_bi0) {
+                                const int32_t b1 = pbi[ik + 1];
+                                if (b1 >= 0 && b1 < args.ne_bt0) {
+                                    m2[1] += pbt[b1];
+                                }
+                            }
+                        }
+                    }
+
                     if (FC_flash_attn_ext_has_bias) {
-                        s2 += s2_t(sm2[j*SH + tiisg])*slope;
+                        s2 += m2*slope;
                     } else {
-                        s2 += s2_t(sm2[j*SH + tiisg]);
+                        s2 += m2;
                     }
                 }
 
@@ -732,12 +788,16 @@ kernel void kernel_flash_attn_ext(
         device const char * blk,
         device       char * dst,
         device const char * rel,
+        device const char * k_pos,
+        device const char * q_pos,
+        device const char * bias_table,
+        device const char * bias_indices,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
 #define FWD_TMPL q_t, k_t, v_t, qk_t, s_t, o_t, kd4x4_t, nl_k, deq_k, vd4x4_t, nl_v, deq_v, DK, DV, Q, C
-#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, rel, shmem_f16, tgpig, tiisg, sgitg
+#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, rel, k_pos, q_pos, bias_table, bias_indices, shmem_f16, tgpig, tiisg, sgitg
     switch (FC_flash_attn_ext_nsg) {
       // note: disabled cases to reduce library load time
       //case 1: kernel_flash_attn_ext_impl<FWD_TMPL, 1>(FWD_ARGS); break;

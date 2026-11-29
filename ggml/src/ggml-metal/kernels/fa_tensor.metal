@@ -10,6 +10,8 @@ constant bool FC_flash_attn_ext_tensor_has_rel   [[function_constant(FC_FLASH_AT
 constant bool FC_flash_attn_ext_tensor_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 5)]];
 
 constant int32_t FC_flash_attn_ext_tensor_rel_type [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 6)]];
+constant bool    FC_flash_attn_ext_tensor_has_ibias [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 7)]];
+constant bool    FC_flash_attn_ext_tensor_has_pos   [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 8)]];
 
 static inline float flash_attn_ext_tensor_rel_load(device const char * rel, int32_t i) {
     if (FC_flash_attn_ext_tensor_rel_type == 2) {
@@ -41,6 +43,10 @@ kernel void kernel_flash_attn_ext_tensor(
         device       char * dst,
         device const char * pad,
         device const char * rel,
+        device const char * k_pos,
+        device const char * q_pos,
+        device const char * bias_table,
+        device const char * bias_indices,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
@@ -221,24 +227,63 @@ kernel void kernel_flash_attn_ext_tensor(
 
             // add rel before the row max, else exp(s - M) can overflow
             if (FC_flash_attn_ext_tensor_has_rel) {
-                const int dmax = iq1 + j + args.q_off - ic;
+                const int iq = iq1 + j;
+                if (FC_flash_attn_ext_tensor_has_pos) {
+                    if (iq < args.ne01) {
+                        device const char * pr = rel + iq2*args.nb_r1 + iq*args.nb_r2 + iq3*args.nb_r3;
+                        const int32_t qp = ((device const int32_t *) q_pos)[(int64_t) iq3*args.ne_qp1 + iq];
+                        device const int32_t * pkp = (device const int32_t *) k_pos + (int64_t) iq3*args.ne_kp1;
 
-                if (iq1 + j < args.ne01 && dmax >= 0 && dmax - (C - 1) < args.ne_r0) {
-                    device const char * pr = rel + iq2*args.nb_r1 + (iq1 + j)*args.nb_r2 + iq3*args.nb_r3;
+                        FOR_UNROLL (short ii = 0; ii < NC; ++ii) {
+                            const int ik = ic + ii*NW + tiisg;
+                            if (ik < args.ne11) {
+                                const int32_t kp = pkp[ik];
+                                const int64_t d  = kp < 0 ? -1 : (int64_t) qp - kp;
+                                if (d >= 0 && d < args.ne_r0) {
+                                    s[ii] += flash_attn_ext_tensor_rel_load(pr, (int32_t) d);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    const int dmax = iq + args.q_off - ic;
 
-                    FOR_UNROLL (short ii = 0; ii < NC; ++ii) {
-                        const int d = dmax - ii*NW - tiisg;
+                    if (iq < args.ne01 && dmax >= 0 && dmax - (C - 1) < args.ne_r0) {
+                        device const char * pr = rel + iq2*args.nb_r1 + iq*args.nb_r2 + iq3*args.nb_r3;
 
-                        if (d >= 0 && d < args.ne_r0) {
-                            s[ii] += flash_attn_ext_tensor_rel_load(pr, d);
+                        FOR_UNROLL (short ii = 0; ii < NC; ++ii) {
+                            const int d = dmax - ii*NW - tiisg;
+
+                            if (d >= 0 && d < args.ne_r0) {
+                                s[ii] += flash_attn_ext_tensor_rel_load(pr, d);
+                            }
                         }
                     }
                 }
             }
 
-            if (FC_flash_attn_ext_tensor_has_mask && blk_cur != 2 && iq1 + j < args.ne31) {
+            if (FC_flash_attn_ext_tensor_has_mask || FC_flash_attn_ext_tensor_has_ibias) {
+                const int iq = iq1 + j;
+                const int64_t q_flat = (int64_t) iq3*args.ne01 + iq;
+                device const int32_t * pbi = (device const int32_t *) bias_indices + q_flat*args.ne_bi0;
+                device const float   * pbt = (device const float   *) bias_table   + (q_flat*args.ne02 + iq2)*args.ne_bt0;
+
                 FOR_UNROLL (short ii = 0; ii < NC; ++ii) {
-                    s[ii] += slope*(float) pm[jj][icr + ii*NW + tiisg];
+                    float mv = (FC_flash_attn_ext_tensor_has_mask && blk_cur != 2 && iq < args.ne31)
+                        ? (float) pm[jj][icr + ii*NW + tiisg]
+                        : 0.0f;
+
+                    if (FC_flash_attn_ext_tensor_has_ibias && iq < args.ne01) {
+                        const int ik = ic + ii*NW + tiisg;
+                        if (ik < args.ne_bi0) {
+                            const int32_t bin = pbi[ik];
+                            if (bin >= 0 && bin < args.ne_bt0) {
+                                mv += pbt[bin];
+                            }
+                        }
+                    }
+
+                    s[ii] += slope*mv;
                 }
             }
 
