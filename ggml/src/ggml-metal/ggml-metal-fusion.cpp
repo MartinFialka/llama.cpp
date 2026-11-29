@@ -1273,6 +1273,77 @@ static bool ggml_metal_fusion_check_mul_mat_fa_ibias(
     return true;
 }
 
+// MUL_MAT(ctrl_fg, gate) + LOOP_GATE (nonorm): channel-parallel fused matvec + tanh-gated update
+static bool ggml_metal_fusion_check_mul_mat_loop_gate(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    const ggml_tensor * mm = nodes[0];
+    const ggml_tensor * lg = nodes[1];
+
+    if (mm->op != GGML_OP_MUL_MAT || lg->op != GGML_OP_LOOP_GATE) {
+        return false;
+    }
+
+    if (lg->src[0] != mm || lg->src[3] != nullptr) {
+        return false;
+    }
+
+    if ((mm->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        ggml_get_src_scale(mm, 0) != nullptr ||
+        ggml_get_src_scale(mm, 1) != nullptr) {
+        return false;
+    }
+
+    int out_idx = node_idxs[idx + 1];
+    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 2, fusion->ops.data(), &out_idx, 1)) {
+        return false;
+    }
+
+    const ggml_tensor * W = mm->src[0];
+    const ggml_tensor * G = mm->src[1];
+    const ggml_tensor * x = lg->src[1];
+    const ggml_tensor * m = lg->src[2];
+
+    if (W->type != GGML_TYPE_F32 || G->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+        x->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F32 || lg->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (W->ne[3] != 1 || G->ne[3] != 1 || lg->ne[3] != 1) {
+        return false;
+    }
+
+    const int64_t R = W->ne[0];
+    const int64_t E = lg->ne[0];
+    if (R <= 0 || R > 256 || (R % 4) != 0 || G->ne[0] != R || W->ne[1] != 2*E) {
+        return false;
+    }
+
+    if (G->ne[1] != lg->ne[1] || G->ne[2] != lg->ne[2] || W->ne[2] <= 0 || (lg->ne[2] % W->ne[2]) != 0) {
+        return false;
+    }
+
+    if (W->nb[0] != sizeof(float) || G->nb[0] != sizeof(float) ||
+        x->nb[0] != sizeof(float) || m->nb[0] != sizeof(float) || lg->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    if ((W->nb[1] % 16) != 0 || (W->nb[2] % 16) != 0 ||
+        (G->nb[1] % 16) != 0 || (G->nb[2] % 16) != 0) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL && lg->ne[1] > 4) {
+        return false;
+    }
+
+    return true;
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -1345,13 +1416,14 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
     GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
 };
 
-static const std::vector<ggml_op> ops_mul_mat_add     = { GGML_OP_MUL_MAT, GGML_OP_ADD };
-static const std::vector<ggml_op> ops_mul_mat_2       = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
-static const std::vector<ggml_op> ops_mul_mat_3       = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
-static const std::vector<ggml_op> ops_mul_mat_4       = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
-static const std::vector<ggml_op> ops_mul_mat_5       = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
-static const std::vector<ggml_op> ops_mul_mat_fa      = { GGML_OP_MUL_MAT, GGML_OP_FLASH_ATTN_EXT };
-static const std::vector<ggml_op> ops_sigmoid_mul     = { GGML_OP_UNARY, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_mul_mat_add       = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_mul_mat_2         = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+static const std::vector<ggml_op> ops_mul_mat_3         = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+static const std::vector<ggml_op> ops_mul_mat_4         = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+static const std::vector<ggml_op> ops_mul_mat_5         = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+static const std::vector<ggml_op> ops_mul_mat_fa        = { GGML_OP_MUL_MAT, GGML_OP_FLASH_ATTN_EXT };
+static const std::vector<ggml_op> ops_mul_mat_loop_gate = { GGML_OP_MUL_MAT, GGML_OP_LOOP_GATE };
+static const std::vector<ggml_op> ops_sigmoid_mul       = { GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_mul_l2_norm     = { GGML_OP_MUL, GGML_OP_L2_NORM };
 static const std::vector<ggml_op> ops_mul_l2_norm_mul = { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_MUL };
 
@@ -1414,12 +1486,12 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SIGMOID_MUL,      ops_sigmoid_mul,      {}, false, ggml_metal_fusion_check_sigmoid_mul },
     { GGML_METAL_FUSION_MUL_L2_NORM,      ops_mul_l2_norm,      {}, false, ggml_metal_fusion_check_mul_l2_norm },
     { GGML_METAL_FUSION_MUL_L2_NORM_MUL,  ops_mul_l2_norm_mul,  {}, false, ggml_metal_fusion_check_mul_l2_norm },
-
     { GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI, ops_mul_mat_2, {0},          true, ggml_metal_fusion_check_mul_mat_q8_0_multi },
     { GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI, ops_mul_mat_3, {0, 1},       true, ggml_metal_fusion_check_mul_mat_q8_0_multi },
     { GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI, ops_mul_mat_4, {0, 1, 2},    true, ggml_metal_fusion_check_mul_mat_q8_0_multi },
     { GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI, ops_mul_mat_5, {0, 1, 2, 3}, true, ggml_metal_fusion_check_mul_mat_q8_0_multi },
     { GGML_METAL_FUSION_MUL_MAT_FA_IBIAS,   ops_mul_mat_fa, {},          true, ggml_metal_fusion_check_mul_mat_fa_ibias },
+    { GGML_METAL_FUSION_MUL_MAT_LOOP_GATE,  ops_mul_mat_loop_gate, {},   true, ggml_metal_fusion_check_mul_mat_loop_gate },
 };
 
 // ---- alloc deps -----------------------------------------------------------
@@ -1439,17 +1511,46 @@ static bool ggml_metal_fusion_match_raw_pattern(
     return true;
 }
 
+static int ggml_metal_fusion_match_alloc_span(
+        const ggml_cgraph * gf, int node_idx, const ggml_metal_fusion & fusion) {
+    if (fusion.ops.size() != fusion.ops_all.size()) {
+        return ggml_metal_fusion_match_raw_pattern(gf, node_idx, fusion.ops_all)
+            ? (int) fusion.ops_all.size()
+            : 0;
+    }
+
+    if (node_idx < 0 || node_idx >= gf->n_nodes || gf->nodes[node_idx]->op != fusion.ops[0]) {
+        return 0;
+    }
+
+    int matched = 1;
+    int pos = node_idx + 1;
+    while (matched < (int) fusion.ops.size() && pos < gf->n_nodes && (pos - node_idx) < GGML_METAL_FUSION_MAX) {
+        if (ggml_op_is_empty(gf->nodes[pos]->op)) {
+            ++pos;
+            continue;
+        }
+        if (gf->nodes[pos]->op != fusion.ops[matched]) {
+            return 0;
+        }
+        ++matched;
+        ++pos;
+    }
+
+    return matched == (int) fusion.ops.size() ? (pos - node_idx) : 0;
+}
+
 static void ggml_metal_fusion_add_pattern_alloc_deps(
         void * user_data,
         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
         ggml_cgraph * gf,
-        const ggml_metal_fusion * fusion,
-        int node_idx) {
-    const int last_node = node_idx + (int) fusion->ops_all.size() - 1;
+        int node_idx,
+        int span) {
+    const int last_node = node_idx + span - 1;
 
     // keep all external inputs alive until the fused output
     std::set<ggml_tensor *> seen;
-    for (int j = 0; j < (int) fusion->ops_all.size(); ++j) {
+    for (int j = 0; j < span; ++j) {
         ggml_tensor * node = gf->nodes[node_idx + j];
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             ggml_tensor * src = node->src[s];
@@ -1466,22 +1567,23 @@ void ggml_metal_fusion_add_alloc_deps(
         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
         ggml_cgraph * gf) {
     for (int i = 0; i < gf->n_nodes; ++i) {
-        const ggml_metal_fusion * best = nullptr;
-        int best_raw = 0;
+        int best_ops = 0;
+        int best_span = 0;
 
         for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
-            if ((int) fusion.ops_all.size() <= best_raw) {
+            if ((int) fusion.ops.size() <= best_ops) {
                 continue;
             }
-            if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
-                best = &fusion;
-                best_raw = (int) fusion.ops_all.size();
+            const int span = ggml_metal_fusion_match_alloc_span(gf, i, fusion);
+            if (span > 0) {
+                best_ops = (int) fusion.ops.size();
+                best_span = span;
             }
         }
 
-        if (best) {
-            ggml_metal_fusion_add_pattern_alloc_deps(user_data, add_alloc_dep, gf, best, i);
-            i += best_raw - 1;
+        if (best_span > 0) {
+            ggml_metal_fusion_add_pattern_alloc_deps(user_data, add_alloc_dep, gf, i, best_span);
+            i += best_span - 1;
         }
     }
 }

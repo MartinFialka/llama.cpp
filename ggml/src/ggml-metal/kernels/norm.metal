@@ -641,3 +641,63 @@ kernel void kernel_loop_gate_nonorm_f32(
     const float4 xv = xr[i];
     y[i] = (xv - precise::tanh(f[i])*xv) + precise::tanh(f[i + n4])*mr[i];
 }
+
+// fused MUL_MAT(ctrl_fg, gate) + LOOP_GATE (nonorm): channel-parallel, 8 threads per channel
+kernel void kernel_ctrl_fg_loop_gate_f32(
+        constant ggml_metal_kargs_ctrl_fg_loop_gate & args,
+        device const char * W,
+        device const char * gate,
+        device const char * x,
+        device const char * m,
+        device       char * dst,
+        threadgroup float4 * s_gate [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort3  ntg3[[threads_per_threadgroup]]) {
+    const ushort ntg = ntg3.x;
+    const int t  = tgpig.y;
+    const int b  = tgpig.z;
+    const int bw = b / args.r2;
+    const int r4 = args.R / 4;
+
+    device const float4 * gv = (device const float4 *) (gate + t*args.nbg1 + b*args.nbg2);
+    for (int k = tpitg; k < r4; k += ntg) {
+        s_gate[k] = gv[k];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ushort lane     = tiisg & 7;
+    const ushort ch_in_sg = tiisg >> 3;
+    const int c = (int) tgpig.x*16 + (int) sgitg*4 + (int) ch_in_sg;
+    if (c >= args.E) {
+        return;
+    }
+
+    device const char   * wb = W + bw*args.nbw2;
+    device const float4 * wf = (device const float4 *) (wb + c*args.nbw1);
+    device const float4 * wg = (device const float4 *) (wb + (c + args.E)*args.nbw1);
+
+    float sf = 0.0f;
+    float sg = 0.0f;
+    for (int k = lane; k < r4; k += 8) {
+        const float4 g4 = s_gate[k];
+        sf += dot(wf[k], g4);
+        sg += dot(wg[k], g4);
+    }
+
+    sf += simd_shuffle_xor(sf, 4);
+    sf += simd_shuffle_xor(sf, 2);
+    sf += simd_shuffle_xor(sf, 1);
+
+    sg += simd_shuffle_xor(sg, 4);
+    sg += simd_shuffle_xor(sg, 2);
+    sg += simd_shuffle_xor(sg, 1);
+
+    if (lane == 0) {
+        const float xv = ((device const float *) (x + t*args.nbx1 + (args.bx ? 0 : b)*args.nbx2))[c];
+        const float mv = ((device const float *) (m + t*args.nbm1 + b*args.nbm2))[c];
+        ((device float *) (dst + t*args.nb1 + b*args.nb2))[c] = (xv - precise::tanh(sf)*xv) + precise::tanh(sg)*mv;
+    }
+}

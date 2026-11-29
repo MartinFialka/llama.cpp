@@ -51,6 +51,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MUL_L2_NORM_MUL,  // MUL + L2_NORM + MUL (scaled L2 clip + post scale, e.g. tau)
     GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI, // MUL_MAT(Q8_0, F32) x N (N in [2, 5]) sharing src1
     GGML_METAL_FUSION_MUL_MAT_FA_IBIAS,   // MUL_MAT(F32[16, n_bins], F32[16, n_head]) + FLASH_ATTN_EXT (inline ibias)
+    GGML_METAL_FUSION_MUL_MAT_LOOP_GATE,  // MUL_MAT + LOOP_GATE (channel-parallel ctrl_fg + loop_gate)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

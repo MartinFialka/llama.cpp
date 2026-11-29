@@ -784,6 +784,23 @@ typedef struct {
 } ggml_metal_kargs_loop_gate;
 
 typedef struct {
+    int32_t  E;
+    int32_t  R;
+    int32_t  r2;    // B / B_w
+    int32_t  bx;    // 1: x broadcasts over the batch
+    uint64_t nbw1;  // W, per output row
+    uint64_t nbw2;  // W, per batch
+    uint64_t nbg1;  // gate, per token
+    uint64_t nbg2;  // gate, per batch
+    uint64_t nbx1;
+    uint64_t nbx2;
+    uint64_t nbm1;
+    uint64_t nbm2;
+    uint64_t nb1;   // dst, per token
+    uint64_t nb2;   // dst, per batch
+} ggml_metal_kargs_ctrl_fg_loop_gate;
+
+typedef struct {
     int64_t  ne00;
     int64_t  ne01;
     int64_t  ne02;

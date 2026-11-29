@@ -2440,6 +2440,39 @@ struct test_loop_gate : public test_case {
     }
 };
 
+// fused MUL_MAT(ctrl_fg, gate) + LOOP_GATE (nonorm)
+struct test_ctrl_fg_loop_gate_fuse : public test_case {
+    const int64_t E, R, n, B;
+    const bool bx;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CTRL_FG_LOOP_GATE_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override { return VARS_TO_STR5(E, R, n, B, bx); }
+
+    test_ctrl_fg_loop_gate_fuse(int64_t E = 2304, int64_t R = 64, int64_t n = 1, int64_t B = 3, bool bx = true)
+        : E(E), R(R), n(n), B(B), bx(bx) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * W    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, R, 2*E, B);
+        ggml_tensor * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, R, n, B);
+        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, E, n, bx ? 1 : B);
+        ggml_tensor * m    = nullptr;
+        if (n == 1) {
+            ggml_tensor * mm = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, E, B + 1, n);
+            m = ggml_permute(ctx, ggml_view_3d(ctx, mm, E, B, n, mm->nb[1], mm->nb[2], 0), 0, 2, 1, 3);
+        } else {
+            m = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, E, n, B);
+        }
+        ggml_tensor * fg = ggml_mul_mat(ctx, W, gate);
+        return ggml_loop_gate(ctx, fg, x, m, nullptr, 1e-6f);
+    }
+};
+
 struct test_ink_situ : public test_case {
     const std::array<int64_t, 4> ne_a;
     float beta;
@@ -12454,7 +12487,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_loop_gate(2304, n, 1, false, true));
             test_cases.emplace_back(new test_loop_gate(2304, n, 3, true,  true, true));
             test_cases.emplace_back(new test_loop_gate(2304, n, 3, false, true, true));
+            test_cases.emplace_back(new test_ctrl_fg_loop_gate_fuse(2304, 64, n, 3, true));
+            test_cases.emplace_back(new test_ctrl_fg_loop_gate_fuse(2304, 64, n, 3, false));
+            test_cases.emplace_back(new test_ctrl_fg_loop_gate_fuse(2304, 64, n, 1, false));
         }
+        test_cases.emplace_back(new test_ctrl_fg_loop_gate_fuse(256, 32, 3, 3, false));
         for (int64_t n_q : {1, 3, 4}) {
             for (int64_t n_b : {0, 1, 5}) {
                 for (int64_t n_tok : {1, 3}) {

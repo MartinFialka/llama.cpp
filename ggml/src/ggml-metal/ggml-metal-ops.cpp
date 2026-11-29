@@ -2974,6 +2974,54 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
 
 static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, int idx, const ggml_tensor * ibias_mm);
 
+static int ggml_metal_op_ctrl_fg_loop_gate(ggml_metal_op_t ctx, int idx) {
+    const ggml_tensor * mm = ctx->node(idx);
+    const ggml_tensor * lg = ctx->node(idx + 1);
+
+    const ggml_tensor * W    = mm->src[0];
+    const ggml_tensor * gate = mm->src[1];
+    const ggml_tensor * x    = lg->src[1];
+    const ggml_tensor * m    = lg->src[2];
+
+    const int32_t E  = (int32_t) lg->ne[0];
+    const int32_t R  = (int32_t) W->ne[0];
+    const int32_t r2 = (int32_t) (lg->ne[2] / W->ne[2]);
+
+    ggml_metal_kargs_ctrl_fg_loop_gate args = {
+        /*.E    =*/ E,
+        /*.R    =*/ R,
+        /*.r2   =*/ r2,
+        /*.bx   =*/ x->ne[2] == 1 && lg->ne[2] > 1,
+        /*.nbw1 =*/ W->nb[1],
+        /*.nbw2 =*/ W->nb[2],
+        /*.nbg1 =*/ gate->nb[1],
+        /*.nbg2 =*/ gate->nb[2],
+        /*.nbx1 =*/ x->nb[1],
+        /*.nbx2 =*/ x->nb[2],
+        /*.nbm1 =*/ m->nb[1],
+        /*.nbm2 =*/ m->nb[2],
+        /*.nb1  =*/ lg->nb[1],
+        /*.nb2  =*/ lg->nb[2],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_ctrl_fg_loop_gate(ctx->lib);
+
+    ggml_metal_encoder_t enc = ctx->enc;
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(W),    1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gate), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),    3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(m),    4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(lg),   5);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD((size_t) R*sizeof(float), 16), 0);
+
+    // 128 threads = 4 simdgroups, 8 threads/channel => 16 channels per threadgroup
+    ggml_metal_encoder_dispatch_threadgroups(enc, (E + 15)/16, lg->ne[1], lg->ne[2], 128, 1, 1);
+
+    return 2;
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2981,6 +3029,10 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     if (n_fuse_fa == 2) {
         ggml_metal_op_flash_attn_ext_impl(ctx, idx + 1, op);
         return 2;
+    }
+
+    if (ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_LOOP_GATE) > 1) {
+        return ggml_metal_op_ctrl_fg_loop_gate(ctx, idx);
     }
 
     ggml_metal_library_t lib = ctx->lib;

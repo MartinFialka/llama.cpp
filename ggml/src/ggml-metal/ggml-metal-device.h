@@ -166,6 +166,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_stat
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul       (ggml_metal_library_t lib, bool is_c4);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_l2_norm       (ggml_metal_library_t lib, bool is_c4, bool post_mul);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_loop_gate         (ggml_metal_library_t lib, bool norm);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ctrl_fg_loop_gate (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_group_norm        (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm              (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t n_fuse);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_scale        (ggml_metal_library_t lib, const struct ggml_tensor * op);
