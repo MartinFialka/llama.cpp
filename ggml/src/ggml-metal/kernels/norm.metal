@@ -449,9 +449,10 @@ kernel void kernel_group_norm_f32(
 
 // attention over depth, one threadgroup of 8 simdgroups per token: the squares of cur and the dots of every row with every
 // query in one pass, then the softmax per query and the mix in a second pass. rows: [states..., rms_norm(cur)]
-constant short FC_depth_mix_nq   [[function_constant(FC_DEPTH_MIX + 0)]];
-constant short FC_depth_mix_nb   [[function_constant(FC_DEPTH_MIX + 1)]];
-constant bool  FC_depth_mix_norm [[function_constant(FC_DEPTH_MIX + 2)]];
+constant short FC_depth_mix_nq    [[function_constant(FC_DEPTH_MIX + 0)]];
+constant short FC_depth_mix_nb    [[function_constant(FC_DEPTH_MIX + 1)]];
+constant bool  FC_depth_mix_norm  [[function_constant(FC_DEPTH_MIX + 2)]];
+constant bool  FC_depth_mix_mul_w [[function_constant(FC_DEPTH_MIX + 3)]];
 
 #define DM_NQ   FC_depth_mix_nq
 #define DM_NB   FC_depth_mix_nb
@@ -464,6 +465,7 @@ kernel void kernel_depth_mix_f32(
         device const char * states,
         device       char * dst,
         device       char * dst_norm,
+        device const char * mul_w,
         threadgroup float * shmem [[threadgroup(0)]],
         uint   tgpig[[threadgroup_position_in_grid]],
         ushort tpitg[[thread_index_in_threadgroup]],
@@ -597,9 +599,11 @@ kernel void kernel_depth_mix_f32(
         }
 
         for (int i = tpitg; i < n4; i += ntg) {
-            for (short q = 0; q < DM_NQ; ++q) {
-                const float4 o = ((device const float4 *) (dst + q*args.nb1 + tgpig*args.nb2))[i];
-                ((device float4 *) (dst_norm + q*args.nbn1 + tgpig*args.nbn2))[i] = o*rn[q];
+            const float4 mw = FC_depth_mix_mul_w ? ((device const float4 *) mul_w)[i] : float4(1.0f);
+            for (short q = 0; q < args.n_q_norm; ++q) {
+                const float4 o  = ((device const float4 *) (dst + q*args.nb1 + tgpig*args.nb2))[i];
+                const float4 yn = o*rn[q];
+                ((device float4 *) (dst_norm + q*args.nbn1 + tgpig*args.nbn2))[i] = FC_depth_mix_mul_w ? yn*mw : yn;
             }
         }
     }

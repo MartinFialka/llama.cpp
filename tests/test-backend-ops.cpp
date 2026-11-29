@@ -2542,6 +2542,50 @@ struct test_depth_mix_rms_norm_fuse : public test_case {
     }
 };
 
+// fused DEPTH_MIX + RMS_NORM + MUL (mode: 0=direct [E,n_q,T], 1=flat [E,T], 2=q0 view of [E,n_q,1]; dual: also consume dm)
+struct test_depth_mix_rms_norm_mul_fuse : public test_case {
+    const int64_t n_embd, n_q, n_b, n_tok;
+    const int mode;
+    const bool dual;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DEPTH_MIX_RMS_NORM_MUL_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override { return VARS_TO_STR6(n_embd, n_q, n_b, n_tok, mode, dual); }
+
+    test_depth_mix_rms_norm_mul_fuse(int64_t n_embd = 2304, int64_t n_q = 1, int64_t n_b = 3, int64_t n_tok = 1, int mode = 1, bool dual = false)
+        : n_embd(n_embd), n_q(n_q), n_b(n_b), n_tok(n_tok), mode(mode), dual(dual) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tok);
+        ggml_tensor * qry = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_q);
+        ggml_tensor * st  = n_b ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_b, n_tok) : nullptr;
+        ggml_tensor * w   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+        ggml_tensor * dm  = ggml_depth_mix(ctx, cur, qry, st, 1.0f/sqrtf(n_embd), 1e-6f);
+        ggml_tensor * x   = dm;
+        if (mode == 1) {
+            x = ggml_reshape_2d(ctx, dm, n_embd, n_tok);
+        } else if (mode == 2) {
+            x = ggml_view_2d(ctx, dm, n_embd, n_tok, dm->nb[2], 0);
+        }
+        ggml_tensor * rn  = ggml_rms_norm(ctx, x, 1e-6f);
+        ggml_tensor * out = ggml_mul(ctx, rn, w);
+        if (!dual) {
+            return out;
+        }
+        if (mode == 2) {
+            ggml_tensor * q1 = ggml_view_2d(ctx, dm, n_embd, n_tok, dm->nb[2], dm->nb[1]);
+            ggml_tensor * q2 = ggml_view_2d(ctx, dm, n_embd, n_tok, dm->nb[2], 2*dm->nb[1]);
+            return ggml_add(ctx, ggml_add(ctx, out, q1), q2);
+        }
+        return ggml_add(ctx, out, x);
+    }
+};
+
 struct test_ink_situ : public test_case {
     const std::array<int64_t, 4> ne_a;
     float beta;
@@ -12857,6 +12901,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_depth_mix_rms_norm_fuse(2304, 1, 3, 1, 1));
         test_cases.emplace_back(new test_depth_mix_rms_norm_fuse(2304, 1, 0, 2, 1));
         test_cases.emplace_back(new test_depth_mix_rms_norm_fuse(2304, 3, 3, 1, 2));
+        test_cases.emplace_back(new test_depth_mix_rms_norm_mul_fuse(2304, 1, 3, 1, 1, false));
+        test_cases.emplace_back(new test_depth_mix_rms_norm_mul_fuse(2304, 1, 3, 1, 1, true));
+        test_cases.emplace_back(new test_depth_mix_rms_norm_mul_fuse(2304, 1, 0, 2, 1, false));
+        test_cases.emplace_back(new test_depth_mix_rms_norm_mul_fuse(2304, 3, 2, 1, 0, true));
+        test_cases.emplace_back(new test_depth_mix_rms_norm_mul_fuse(2304, 3, 3, 1, 2, true));
         for (int64_t n_q : {1, 3, 4}) {
             for (int64_t n_b : {0, 1, 5}) {
                 for (int64_t n_tok : {1, 3}) {

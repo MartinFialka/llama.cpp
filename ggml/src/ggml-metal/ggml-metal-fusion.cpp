@@ -1768,7 +1768,7 @@ static bool ggml_metal_fusion_check_concat_mul_mat(
     return true;
 }
 
-// DEPTH_MIX + RMS_NORM: dual-output depth_mix writing both dst and rms_norm(dst)
+// DEPTH_MIX + RMS_NORM (+ optional MUL): dual-output depth_mix writing dst and rms_norm(dst) (* mul_w)
 static bool ggml_metal_fusion_check_depth_mix_rms_norm(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -1776,10 +1776,11 @@ static bool ggml_metal_fusion_check_depth_mix_rms_norm(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
-    GGML_UNUSED(fusion);
+    const bool has_mul = fusion->id == GGML_METAL_FUSION_DEPTH_MIX_RMS_NORM_MUL;
 
-    const ggml_tensor * dm = nodes[0];
-    const ggml_tensor * rn = nodes[1];
+    const ggml_tensor * dm  = nodes[0];
+    const ggml_tensor * rn  = nodes[1];
+    const ggml_tensor * mul = has_mul ? nodes[2] : nullptr;
 
     if (dm->op != GGML_OP_DEPTH_MIX || rn->op != GGML_OP_RMS_NORM) {
         return false;
@@ -1815,24 +1816,48 @@ static bool ggml_metal_fusion_check_depth_mix_rms_norm(
     const bool match_flat    = n_q == 1 && ggml_is_contiguous(src) && src->ne[0] == E && src->ne[1] == T && src->ne[2] == 1;
     const bool match_permute = T == 1 && src->ne[0] == E && src->ne[1] == 1 && src->ne[2] == n_q &&
                                src->nb[0] == sizeof(float) && src->nb[2] == dm->nb[1];
-    if (!match_direct && !match_flat && !match_permute) {
+    const bool match_q0      = has_mul && n_q > 1 && src->ne[0] == E && src->ne[1] == T && src->ne[2] == 1 &&
+                               src->nb[0] == sizeof(float) && (T == 1 || src->nb[1] == dm->nb[2]);
+    if (!match_direct && !match_flat && !match_permute && !match_q0) {
         return false;
     }
 
-    // do not steal RMS_NORM from a trailing RMS_NORM+MUL (build_norm on non-looped layers)
-    for (int j = node_idxs[idx + 1] + 1; j < gf->n_nodes; ++j) {
-        const ggml_tensor * next = gf->nodes[j];
-        if (ggml_op_is_empty(next->op)) {
-            continue;
-        }
-        if (next->op == GGML_OP_MUL && (next->src[0] == rn || next->src[1] == rn)) {
+    const ggml_tensor * mul_w = nullptr;
+    if (has_mul) {
+        if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul)) {
             return false;
         }
-        break;
+        if (mul->src[0] != rn && mul->src[1] != rn) {
+            return false;
+        }
+        mul_w = mul->src[0] == rn ? mul->src[1] : mul->src[0];
+        if (!mul_w || mul_w->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul_w) ||
+            mul_w->ne[0] != E || mul_w->ne[1] != 1 || mul_w->ne[2] != 1 || mul_w->ne[3] != 1 ||
+            !ggml_are_same_shape(rn, mul)) {
+            return false;
+        }
+    } else {
+        // do not steal RMS_NORM from a trailing RMS_NORM+MUL (build_norm on non-looped layers)
+        for (int j = node_idxs[idx + 1] + 1; j < gf->n_nodes; ++j) {
+            const ggml_tensor * next = gf->nodes[j];
+            if (ggml_op_is_empty(next->op)) {
+                continue;
+            }
+            if (next->op == GGML_OP_MUL && (next->src[0] == rn || next->src[1] == rn)) {
+                return false;
+            }
+            break;
+        }
     }
 
-    if (mode == GGML_METAL_FUSION_FULL && ggml_metal_fusion_overlap(dm, rn)) {
-        return false;
+    const ggml_tensor * out_norm = has_mul ? mul : rn;
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (ggml_metal_fusion_overlap(dm, out_norm)) {
+            return false;
+        }
+        if (has_mul && ggml_metal_fusion_overlap(out_norm, mul_w)) {
+            return false;
+        }
     }
 
     return true;
@@ -1965,7 +1990,8 @@ static const std::vector<ggml_op> ops_mul_mat_fa_sigmoid_mul = { GGML_OP_MUL_MAT
 static const std::vector<ggml_op> ops_mul_mat_loop_gate     = { GGML_OP_MUL_MAT, GGML_OP_LOOP_GATE };
 static const std::vector<ggml_op> ops_concat_mul_mat        = { GGML_OP_CONCAT, GGML_OP_MUL_MAT };
 static const std::vector<ggml_op> ops_repeat_concat_mul_mat = { GGML_OP_REPEAT, GGML_OP_CONCAT, GGML_OP_MUL_MAT };
-static const std::vector<ggml_op> ops_depth_mix_rms_norm    = { GGML_OP_DEPTH_MIX, GGML_OP_RMS_NORM };
+static const std::vector<ggml_op> ops_depth_mix_rms_norm     = { GGML_OP_DEPTH_MIX, GGML_OP_RMS_NORM };
+static const std::vector<ggml_op> ops_depth_mix_rms_norm_mul = { GGML_OP_DEPTH_MIX, GGML_OP_RMS_NORM, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_sigmoid_mul           = { GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_mul_l2_norm     = { GGML_OP_MUL, GGML_OP_L2_NORM };
 static const std::vector<ggml_op> ops_mul_l2_norm_mul = { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_MUL };
@@ -2055,7 +2081,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_LOOP_GATE,     ops_mul_mat_loop_gate,     {},           true,  ggml_metal_fusion_check_mul_mat_loop_gate },
     { GGML_METAL_FUSION_CONCAT_MUL_MAT,        ops_concat_mul_mat,        {},           true,  ggml_metal_fusion_check_concat_mul_mat },
     { GGML_METAL_FUSION_REPEAT_CONCAT_MUL_MAT, ops_repeat_concat_mul_mat, {},           true,  ggml_metal_fusion_check_concat_mul_mat },
-    { GGML_METAL_FUSION_DEPTH_MIX_RMS_NORM,    ops_depth_mix_rms_norm,    {0},          true,  ggml_metal_fusion_check_depth_mix_rms_norm },
+    { GGML_METAL_FUSION_DEPTH_MIX_RMS_NORM,     ops_depth_mix_rms_norm,     {0},          true,  ggml_metal_fusion_check_depth_mix_rms_norm },
+    { GGML_METAL_FUSION_DEPTH_MIX_RMS_NORM_MUL, ops_depth_mix_rms_norm_mul, {0},          true,  ggml_metal_fusion_check_depth_mix_rms_norm },
 };
 
 // ---- alloc deps -----------------------------------------------------------

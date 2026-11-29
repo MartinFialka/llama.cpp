@@ -2379,7 +2379,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_l2_norm(ggml
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_metal_library_t lib, const ggml_tensor * op, bool norm) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_metal_library_t lib, const ggml_tensor * op, bool norm, bool mul_w) {
     assert(op->op == GGML_OP_DEPTH_MIX);
     GGML_UNUSED(op);
 
@@ -2388,14 +2388,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_m
     const int16_t n_b = op->src[2] ? op->src[2]->ne[1] : 0;
 
     char name[256];
-    snprintf(name, 256, "%s_nq=%d_nb=%d_norm=%d", base, n_q, n_b, norm ? 1 : 0);
+    snprintf(name, 256, "%s_nq=%d_nb=%d_norm=%d_mul=%d", base, n_q, n_b, norm ? 1 : 0, mul_w ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
-        ggml_metal_cv_set_int16(cv, n_q,  FC_DEPTH_MIX + 0);
-        ggml_metal_cv_set_int16(cv, n_b,  FC_DEPTH_MIX + 1);
-        ggml_metal_cv_set_bool (cv, norm, FC_DEPTH_MIX + 2);
+        ggml_metal_cv_set_int16(cv, n_q,   FC_DEPTH_MIX + 0);
+        ggml_metal_cv_set_int16(cv, n_b,   FC_DEPTH_MIX + 1);
+        ggml_metal_cv_set_bool (cv, norm,  FC_DEPTH_MIX + 2);
+        ggml_metal_cv_set_bool (cv, mul_w, FC_DEPTH_MIX + 3);
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
         ggml_metal_cv_free(cv);
     }

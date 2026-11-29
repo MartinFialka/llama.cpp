@@ -733,17 +733,18 @@ typedef struct {
 } ggml_metal_kargs_mul_l2_norm;
 
 typedef struct {
-    int32_t  ne0;    // n_embd
+    int32_t  ne0;      // n_embd
     int32_t  n_q;
     int32_t  n_b;
-    uint64_t nb_cur; // cur, per token
-    uint64_t nb_q;   // query, per query
-    uint64_t nbs1;   // states, per block
-    uint64_t nbs2;   // states, per token
-    uint64_t nb1;    // dst, per query
-    uint64_t nb2;    // dst, per token
-    uint64_t nbn1;   // dst_norm, per query (when fused with RMS_NORM)
-    uint64_t nbn2;   // dst_norm, per token (when fused with RMS_NORM)
+    int32_t  n_q_norm; // number of queries to norm (1 or n_q when fused with RMS_NORM)
+    uint64_t nb_cur;   // cur, per token
+    uint64_t nb_q;     // query, per query
+    uint64_t nbs1;     // states, per block
+    uint64_t nbs2;     // states, per token
+    uint64_t nb1;      // dst, per query
+    uint64_t nb2;      // dst, per token
+    uint64_t nbn1;     // dst_norm, per query (when fused with RMS_NORM)
+    uint64_t nbn2;     // dst_norm, per token (when fused with RMS_NORM)
     float    scale;
     float    eps;
     float    eps_norm;

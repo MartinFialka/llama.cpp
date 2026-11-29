@@ -5247,9 +5247,28 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
-    const int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_DEPTH_MIX_RMS_NORM);
-    const bool fuse_norm = n_fuse == 2;
-    const ggml_tensor * rn = fuse_norm ? ctx->node(idx + 1) : nullptr;
+    int n_fuse = 1;
+    bool fuse_norm = false;
+    bool fuse_mul  = false;
+    if (ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_DEPTH_MIX_RMS_NORM ||
+                       ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_DEPTH_MIX_RMS_NORM_MUL)) {
+            ctx->count_fusions(fusion);
+            n_fuse    = n;
+            fuse_norm = true;
+            fuse_mul  = ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_DEPTH_MIX_RMS_NORM_MUL;
+            if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+                GGML_LOG_DEBUG("%s: fuse: %s to %s, %d nodes\n", __func__, ggml_op_name(op->op), ggml_op_name(ctx->node(idx + n - 1)->op), n);
+            }
+        }
+    }
+
+    const ggml_tensor * rn       = fuse_norm ? ctx->node(idx + 1) : nullptr;
+    const ggml_tensor * mul      = fuse_mul  ? ctx->node(idx + 2) : nullptr;
+    const ggml_tensor * dst_norm = fuse_mul  ? mul : rn;
+    const ggml_tensor * mul_w    = fuse_mul  ? (mul->src[0] == rn ? mul->src[1] : mul->src[0]) : nullptr;
 
     const ggml_tensor * cur    = op->src[0];
     const ggml_tensor * query  = op->src[1];
@@ -5258,6 +5277,7 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
     float params[2];
     memcpy(params, op->op_params, sizeof(params));
 
+    int32_t  n_q_norm = 0;
     uint64_t nbn1 = 0;
     uint64_t nbn2 = 0;
     float eps_norm = 0.0f;
@@ -5265,14 +5285,21 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
         memcpy(&eps_norm, rn->op_params, sizeof(float));
         const ggml_tensor * src = rn->src[0];
         if (op->ne[1] == 1 && src->ne[1] == op->ne[2] && src->ne[2] == 1) {
+            n_q_norm = 1;
             nbn1 = 0;
-            nbn2 = rn->nb[1];
+            nbn2 = dst_norm->nb[1];
         } else if (op->ne[2] == 1 && src->ne[1] == 1 && src->ne[2] == op->ne[1]) {
-            nbn1 = rn->nb[2];
+            n_q_norm = (int32_t) op->ne[1];
+            nbn1 = dst_norm->nb[2];
             nbn2 = 0;
+        } else if (op->ne[1] > 1 && src->ne[1] == op->ne[2] && src->ne[2] == 1) {
+            n_q_norm = 1;
+            nbn1 = 0;
+            nbn2 = dst_norm->nb[1];
         } else {
-            nbn1 = rn->nb[1];
-            nbn2 = rn->nb[2];
+            n_q_norm = (int32_t) op->ne[1];
+            nbn1 = dst_norm->nb[1];
+            nbn2 = dst_norm->nb[2];
         }
     }
 
@@ -5280,6 +5307,7 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
         /*.ne0      =*/ (int32_t) cur->ne[0],
         /*.n_q      =*/ (int32_t) op->ne[1],
         /*.n_b      =*/ states ? (int32_t) states->ne[1] : 0,
+        /*.n_q_norm =*/ n_q_norm,
         /*.nb_cur   =*/ cur->ne[0]*sizeof(float),
         /*.nb_q     =*/ query->ne[0]*sizeof(float),
         /*.nbs1     =*/ states ? states->nb[1] : 0,
@@ -5293,7 +5321,7 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
         /*.eps_norm =*/ eps_norm,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_depth_mix(lib, op, fuse_norm);
+    auto pipeline = ggml_metal_library_get_pipeline_depth_mix(lib, op, fuse_norm, fuse_mul);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -5301,7 +5329,8 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(query), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(states ? states : cur), 3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    4);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(fuse_norm ? rn : op), 5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(fuse_norm ? dst_norm : op), 5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(fuse_mul ? mul_w : op), 6);
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
 
