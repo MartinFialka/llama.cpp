@@ -558,7 +558,7 @@ void kernel_mul_mv_q8_0_f32_impl(
 
     // each thread in a SIMD group deals with NQ = 8 quants (2x packed_char4) at a time
     for (int ib = ix; ib < nb; ib += NW/4) {
-        device const float4 * y4 = (device const float4 *) yb;
+        device const packed_float4 * y4 = (device const packed_float4 *) yb;
         const float4 yl0 = y4[0];
         const float4 yl1 = y4[1];
 
@@ -3156,16 +3156,6 @@ kernel void kernel_mul_mv_mxfp4_f32(
     kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
-// 4 E2M1 nibbles (one per byte of x, values 0..15) -> their values times 2^-14, exact:
-// the nibble's magnitude bits are an fp16 exponent/mantissa pair, its sign bit the fp16 sign
-static inline float4 nvfp4_e2m1x4_scaled(uint32_t x) {
-    const uint32_t e = x & 0x00FF00FFu;        // bytes 0 and 2 in the two 16-bit lanes
-    const uint32_t o = (x >> 8) & 0x00FF00FFu; // bytes 1 and 3
-    const half2 a = as_type<half2>(((e & 0x00080008u) << 12) | ((e & 0x00070007u) << 9));
-    const half2 b = as_type<half2>(((o & 0x00080008u) << 12) | ((o & 0x00070007u) << 9));
-    return float4(a[0], b[0], a[1], b[1]);
-}
-
 template<int NR0, typename args_t>
 void kernel_mul_mv_nvfp4_f32_impl(
         args_t args,
@@ -3187,11 +3177,16 @@ void kernel_mul_mv_nvfp4_f32_impl(
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
-    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
-    const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+    const uint64_t offset0 = (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset1 = r1*args.nb11 + (i12)*args.nb12 + (i13)*args.nb13;
 
-    device const block_nvfp4 * x = (device const block_nvfp4 *) (src0 + offset0);
-    device const float       * y = (device const float       *) (src1 + offset1);
+    device const block_nvfp4 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const int r = min(first_row + row, args.ne01 - 1);
+        ax[row] = (device const block_nvfp4 *) (src0 + offset0 + r*args.nb01);
+    }
+
+    device const float * y = (device const float *) (src1 + offset1);
 
     const int nb   = args.ne00/QK_NVFP4;
     const int ns01 = args.nb01/args.nb00; // this can be larger than nb for permuted src0 tensors
@@ -3205,24 +3200,24 @@ void kernel_mul_mv_nvfp4_f32_impl(
     device const float * yb = y + ix*QK_NVFP4 + it*QK_NVFP4_SUB;
 
     for (int ib = ix; ib < nb && ib < ns01; ib += 8) {
-        device const float4 * y4 = (device const float4 *) yb;
+        device const packed_float4 * y4 = (device const packed_float4 *) yb;
 
         FOR_UNROLL (short i = 0; i < 4; ++i) {
             yl[i] = y4[i];
         }
 
         FOR_UNROLL (short row = 0; row < NR0; row++) {
-            device const block_nvfp4 & xb = x[row*ns01 + ib];
+            device const block_nvfp4 & xb = ax[row][ib];
             // a block is 36 bytes, so its scales and quants are 4-byte aligned: word loads, not byte loads
             device const uint32_t * q32 = (device const uint32_t *) (xb.qs + it*(QK_NVFP4_SUB/2));
 
             const uint32_t w0 = q32[0]; // quants 0..3: low nibbles are elements 0..3, high 8..11
             const uint32_t w1 = q32[1]; // quants 4..7: low nibbles are elements 4..7, high 12..15
 
-            float4 acc1 = yl[0]*nvfp4_e2m1x4_scaled( w0       & 0x0F0F0F0Fu);
-            float4 acc2 = yl[1]*nvfp4_e2m1x4_scaled( w1       & 0x0F0F0F0Fu);
-            float4 acc3 = yl[2]*nvfp4_e2m1x4_scaled((w0 >> 4) & 0x0F0F0F0Fu);
-            float4 acc4 = yl[3]*nvfp4_e2m1x4_scaled((w1 >> 4) & 0x0F0F0F0Fu);
+            float4 acc1 = yl[0]*e2m1_lo4(w0);
+            float4 acc2 = yl[1]*e2m1_lo4(w1);
+            float4 acc3 = yl[2]*e2m1_hi4(w0);
+            float4 acc4 = yl[3]*e2m1_hi4(w1);
 
             acc1 = (acc1 + acc3) + (acc2 + acc4);
 
