@@ -2,21 +2,21 @@
 
 Faster **Inkling-2-Mini** on Apple Silicon, built directly on upstream **[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)** (`b12845`, zero Unsloth dependency). Adds Metal kernels, graph fusions, and fused ggml ops for Inkling 2's looped architecture (`inkling2_loop`).
 
-Same weights, same quality, **+84% decode and +38–75% prefill on an M1 Max**. Includes a self-sovereign pipeline: convert Hugging Face safetensors to native GGUF locally, follow `ggml-org/llama.cpp` directly, and run `llama-server` in Router Mode with the built-in MIT WebUI (`ui/apps/chat`) and OpenAI-compatible API.
+Same weights, same quality, **+88% decode and +36–74% prefill on an M1 Max**. Includes a self-sovereign pipeline: convert Hugging Face safetensors to native GGUF locally, follow `ggml-org/llama.cpp` directly, and run `llama-server` in Router Mode with the built-in MIT WebUI (`ui/apps/chat`) and OpenAI-compatible API.
 
 | M1 Max 64 GB, AC power, `Inkling-2-Mini-NVFP4-Q8_0.gguf` (`-fa 1`) | stock `ggml-org b12845` | `inkling` | speedup |
 |---|---:|---:|---:|
-| `llama-bench` decode `tg64` (alternating 2×3) | 23.89 tok/s | **43.87 tok/s** | **+83.6%** |
-| `llama-bench` prefill `pp512` | 242.46 tok/s | **334.29 tok/s** | **+37.9%** |
-| `llama-bench` decode `tg64 @ d1024` | 23.56 tok/s | **41.14 tok/s** | **+74.6%** |
-| `llama-bench` prefill `pp512 @ d1024` | 191.82 tok/s | **297.13 tok/s** | **+54.9%** |
-| `llama-bench` decode `tg64 @ d4096` | 22.98 tok/s | **40.17 tok/s** | **+74.8%** |
-| `llama-bench` prefill `pp512 @ d4096` | 170.53 tok/s | **297.73 tok/s** | **+74.6%** |
-| KLD vs CPU reference (32 chunks, `-c 512`, lower is better) | 0.002050 ± 0.000062 | **0.002076 ± 0.000059** | +0.000026 (0.30σ) |
-| Same top-p vs CPU reference (32 chunks) | 98.627 ± 0.129% | **98.811 ± 0.120%** | within noise |
-| Decode KLD vs CPU reference (`-ub 1`, 8 chunks, `-c 512`) | — | **0.001438 ± 0.000104** | Same top-p 98.480% |
+| `llama-bench` decode `tg64` (alternating 2×3) | 23.90 tok/s | **45.04 tok/s** | **+88.5%** |
+| `llama-bench` prefill `pp512` | 242.22 tok/s | **329.85 tok/s** | **+36.2%** |
+| `llama-bench` decode `tg64 @ d1024` | 24.30 tok/s | **41.40 tok/s** | **+70.4%** |
+| `llama-bench` prefill `pp512 @ d1024` | 186.39 tok/s | **301.19 tok/s** | **+61.6%** |
+| `llama-bench` decode `tg64 @ d4096` | 23.53 tok/s | **40.82 tok/s** | **+73.5%** |
+| `llama-bench` prefill `pp512 @ d4096` | 169.41 tok/s | **294.54 tok/s** | **+73.9%** |
+| KLD vs CPU reference (32 chunks, `-c 512`, lower is better) | 0.002050 ± 0.000062 | **0.002144 ± 0.000061** | +0.000094 (1.08σ) |
+| Same top-p vs CPU reference (32 chunks) | 98.627 ± 0.129% | **98.652 ± 0.128%** | within noise |
+| Decode KLD vs CPU reference (`-ub 1`, 8 chunks, `-c 512`) | — | **0.001563 ± 0.000110** | Same top-p 98.922% |
 
-Unit tests on `MTL0` (0 failures): `INK_EVAL=1` 105/105 (+240 `fa_vec`), `n_bins=` 56/56, `MUL_MAT`/`MUL_MAT_ID` (`nvfp4|q8_0`) 372/372. Greedy decode (`llama-cli -fa 1 --temp 0 -n 128`) produces coherent CoT and exact arithmetic at 43.5 tok/s.
+Unit tests on `MTL0` (0 failures): `INK_EVAL=1` 149/149 (+240 `fa_vec`), `n_bins=` 56/56, `MUL_MAT`/`MUL_MAT_ID` (`nvfp4|q8_0`) 372/372. Greedy decode (`llama-cli -fa 1 --temp 0 -n 128`) produces coherent CoT and exact arithmetic at 43.8 tok/s.
 
 ## Build the GGUF locally (self-sovereign)
 
@@ -84,13 +84,13 @@ MODEL=/path/to/model.gguf inkling/inkling.sh check   # + stock vs patched 32-chu
 
 ## What changed
 
-Inkling 2 runs its middle layers in a loop (48 layer visits of many small ops), originally producing ~5.7k serial Metal dispatches per token. The fork reduces decode to **1,512 dispatches/tok (1,084 barriers/tok)** by eliminating both kernel bottlenecks and graph dispatch/barrier overhead:
+Inkling 2 runs its middle layers in a loop (48 layer visits of many small ops), originally producing ~5.7k serial Metal dispatches per token (3,670 dispatches in stock `b12845`). The fork reduces decode to **1,044 dispatches/tok (850 barriers/tok)** by eliminating both kernel bottlenecks and graph dispatch/barrier overhead:
 
 - **NVFP4 `mul_mv` (Metal)**: word loads, LUT-free E2M1 decode, 1 sub-block per thread (`NR0=8`), single-base-pointer clamped row offsets.
-- **Q8_0 `mul_mv` (Metal)**: vectorized independent simdgroups (`NR0=4`), `packed_float4` loads, row clamping, plus multi-output same-input `Q8_0` fusion (2–5 consecutive `MUL_MAT` dispatches in a single grid).
-- **Short-KV `flash_attn_ext_vec` & inline indexed bias (Metal)**: single-workgroup direct store (`nwg=1`) with zero-regression `kv_lim` heuristic, native banded/relative bias lookup, inline 16-dim indexed-bias projection (`MUL_MAT + FLASH_ATTN_EXT`), and direct decode sink passing.
+- **Q8_0 `mul_mv` (Metal)**: vectorized independent simdgroups (`NR0=4`), `packed_float4` loads, row clamping, multi-output same-input `Q8_0` fusion (2–5 consecutive `MUL_MAT` dispatches in a single grid), and `MUL_MAT + CONV_STATE(+ADD)` epilogue fusion for decode.
+- **Short-KV `flash_attn_ext_vec`, inline indexed bias & gated epilogue (Metal)**: single-workgroup direct store (`nwg=1`) with zero-regression `kv_lim` heuristic, native banded/relative bias lookup, inline 16-dim indexed-bias projection (`MUL_MAT + FLASH_ATTN_EXT`), direct decode sink passing, and fused sigmoid gate multiply (`FA + SIGMOID + MUL`) in both `fa_vec` and `fa_vec_reduce`.
 - **Metal graph reorderer**: view-level memory range tracking and expanded `h_safe` op set for better concurrency.
-- **Kernel fusions (Metal)**: `SIGMOID + MUL`, `MUL + L2_NORM (+ MUL)`, `CONCAT + CPY + SSM_CONV` (`CONV_STATE` with dynamic taps and residual add), `MOE_REDUCE + CONV_STATE + ADD` (MoE output reduction fused with trailing short-conv state update and residual add), channel-parallel `ctrl_fg MUL_MAT + LOOP_GATE`, 2-input `ctrl_down` (`[REPEAT +] CONCAT + MUL_MAT`), and dual-output `DEPTH_MIX + RMS_NORM`.
+- **Kernel fusions (Metal)**: `SIGMOID + MUL`, `MUL + L2_NORM (+ MUL)`, `CONCAT + CPY + SSM_CONV` (`CONV_STATE` with dynamic taps, residual add, and fused K/V head `L2_NORM`/`RMS_NORM` + KV-cache `SET_ROWS`), `GET_ROWS + GLU(SITU)` and `GET_ROWS + MUL + MOE_REDUCE (+ CONV_STATE + ADD)` (inlining NVFP4 MoE scale lookup into SITU and MoE output reduction), channel-parallel `ctrl_fg MUL_MAT + LOOP_GATE`, 2-input `ctrl_down` (`[REPEAT +] CONCAT + MUL_MAT`), and dual-output `DEPTH_MIX + RMS_NORM (+ MUL)`.
 - **Fused Inkling 2 ops (CPU + Metal)**: `GGML_OP_DEPTH_MIX`, `GGML_OP_LOOP_GATE`, `GGML_GLU_OP_SITU` (softcapped SwiGLU with deferred `scale_weight` in `mul_mat_id_ext`).
 - **Load-time derived weights**: `post_load_data` hook folds static router/norm/clip scales once at model load.
 
