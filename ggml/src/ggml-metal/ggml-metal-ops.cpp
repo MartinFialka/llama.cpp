@@ -4309,10 +4309,22 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 }
             }
         } else {
-            nwg = 32;
-            nsg = 1;
-            while (2*nwg*nsg*ncpsg < ne11_attn && nsg < 4) {
-                nsg *= 2;
+            // for short KV with enough query/head threadgroups to saturate the GPU,
+            // use a single workgroup and store directly to dst, avoiding idle workgroups,
+            // the intermediate temp buffer barrier, and the reduce dispatch
+            const int64_t ntg_base = ((ne01 + nqptg - 1)/nqptg)*ne02*ne03;
+            if (ne11_attn <= 1024 && ntg_base >= 24) {
+                nwg = 1;
+                nsg = 1;
+                while (nwg*nsg*ncpsg < ne11_attn && nsg < 4) {
+                    nsg *= 2;
+                }
+            } else {
+                nwg = 32;
+                nsg = 1;
+                while (2*nwg*nsg*ncpsg < ne11_attn && nsg < 4) {
+                    nsg *= 2;
+                }
             }
         }
 
