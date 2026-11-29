@@ -2405,12 +2405,12 @@ struct test_glu_split : public test_case {
 
 // GGML_GLU_OP_SITU: softcapped SwiGLU of Inkling2 MoE, a and b strided views of one gate_up row like the model
 // GGML_OP_DEPTH_MIX
-struct test_depth_mix : public test_case {
+struct test_ink_depth_mix : public test_case {
     const int64_t n_embd, n_q, n_b, n_tok;
 
     std::string vars() override { return VARS_TO_STR4(n_embd, n_q, n_b, n_tok); }
 
-    test_depth_mix(int64_t n_embd = 2304, int64_t n_q = 1, int64_t n_b = 3, int64_t n_tok = 1) : n_embd(n_embd), n_q(n_q), n_b(n_b), n_tok(n_tok) {}
+    test_ink_depth_mix(int64_t n_embd = 2304, int64_t n_q = 1, int64_t n_b = 3, int64_t n_tok = 1) : n_embd(n_embd), n_q(n_q), n_b(n_b), n_tok(n_tok) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tok);
@@ -2440,7 +2440,7 @@ struct test_loop_gate : public test_case {
     }
 };
 
-struct test_situ : public test_case {
+struct test_ink_situ : public test_case {
     const std::array<int64_t, 4> ne_a;
     float beta;
     float lb;
@@ -2449,7 +2449,7 @@ struct test_situ : public test_case {
 
     bool scaled;
 
-    test_situ(std::array<int64_t, 4> ne_a = {1152, 8, 2, 1}, float beta = 4.0f, float lb = 25.0f, bool scaled = false) : ne_a(ne_a), beta(beta), lb(lb), scaled(scaled) {}
+    test_ink_situ(std::array<int64_t, 4> ne_a = {1152, 8, 2, 1}, float beta = 4.0f, float lb = 25.0f, bool scaled = false) : ne_a(ne_a), beta(beta), lb(lb), scaled(scaled) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         auto ne = ne_a; ne[0] *= 2;
@@ -12304,7 +12304,7 @@ static const ggml_type other_types[] = {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     if (getenv("INK_EVAL")) { // Inkling clip shapes and situ
-        test_cases.emplace_back(new test_situ());
+        test_cases.emplace_back(new test_ink_situ());
         for (int64_t n : {1, 2}) {
             test_cases.emplace_back(new test_loop_gate(2304, n, 3, true,  true));
             test_cases.emplace_back(new test_loop_gate(2304, n, 3, false, false));
@@ -12315,14 +12315,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n_q : {1, 3, 4}) {
             for (int64_t n_b : {0, 1, 5}) {
                 for (int64_t n_tok : {1, 3}) {
-                    test_cases.emplace_back(new test_depth_mix(2304, n_q, n_b, n_tok));
+                    test_cases.emplace_back(new test_ink_depth_mix(2304, n_q, n_b, n_tok));
                 }
             }
         }
-        test_cases.emplace_back(new test_depth_mix(256, 4, 8, 7));
-        test_cases.emplace_back(new test_situ({1152, 8, 2, 1}, 4.0f, 0.0f));
-        test_cases.emplace_back(new test_situ({64, 3, 5, 1}, 2.5f, 7.0f));
-        test_cases.emplace_back(new test_situ({1152, 8, 2, 1}, 4.0f, 25.0f, true));
+        test_cases.emplace_back(new test_ink_depth_mix(256, 4, 8, 7));
+        test_cases.emplace_back(new test_ink_situ({1152, 8, 2, 1}, 4.0f, 0.0f));
+        test_cases.emplace_back(new test_ink_situ({64, 3, 5, 1}, 2.5f, 7.0f));
+        test_cases.emplace_back(new test_ink_situ({1152, 8, 2, 1}, 4.0f, 25.0f, true));
         for (float eps : {22.627417f, 8.0f}) {
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, {128, 24, 2, 1}, eps));
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, {128, 8, 2, 1}, eps));
