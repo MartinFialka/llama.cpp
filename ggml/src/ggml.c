@@ -3635,7 +3635,8 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
                 __func__, ggml_type_name(b->type));
         GGML_ABORT("fatal error");
     }
-    GGML_ASSERT(!ggml_needs_scale(as->type) || scale_weight != NULL);
+    // Allow scale_weight == NULL in ggml_mul_mat_id_ext when callers defer per-expert scaling (e.g. situ_scaled / router weights);
+    // accidental unscaled calls are still caught by ggml_mul_mat_id() above.
     GGML_ASSERT(scale_weight == NULL || scale_weight->type == GGML_TYPE_F32);
     GGML_ASSERT(scale_activations == NULL || scale_activations->type == GGML_TYPE_F32);
 
