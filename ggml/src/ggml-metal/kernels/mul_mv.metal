@@ -689,6 +689,93 @@ kernel void kernel_mul_mv_q8_0_f32_multi(
     }
 }
 
+[[host_name("kernel_mul_mv_q8_0_f32_conv_state")]]
+kernel void kernel_mul_mv_q8_0_f32_conv_state(
+        constant ggml_metal_kargs_mul_mv_conv_state & args,
+        device const char  * src0,
+        device const char  * src1,
+        device const char  * past,
+        device const char  * conv_w,
+        device       char  * state,
+        device const float * res,
+        device       float * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NR0 = N_R0_Q8_0;
+    const short NSG = FC_mul_mv_nsg;
+
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+
+    const int nb = args.ne00 / QK8_0;
+
+    const int first_row = (tgpig.x * NSG + sgitg) * NR0;
+    if (first_row >= args.ne01) {
+        return;
+    }
+
+    device const float * y = (device const float *) src1;
+
+    device const block_q8_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const int r = min(first_row + row, args.ne01 - 1);
+        ax[row] = (device const block_q8_0 *) (src0 + (uint64_t) r * args.nb01);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg/(NW/NQ); // 0...7
+    const short il = tiisg%(NW/NQ); // 0...3
+
+    device const float * yb = y + ix*QK8_0 + il*NQ;
+
+    for (int ib = ix; ib < nb; ib += NW/4) {
+        device const packed_float4 * y4 = (device const packed_float4 *) yb;
+        const float4 yl0 = y4[0];
+        const float4 yl1 = y4[1];
+
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            device const block_q8_0 & xb = ax[row][ib];
+            device const packed_char4 * qs = (device const packed_char4 *) (xb.qs + il*NQ);
+
+            const float4 acc = fma(float4(qs[1]), yl1, float4(qs[0]) * yl0);
+            sumf[row] += float(xb.d) * ((acc[0] + acc[1]) + (acc[2] + acc[3]));
+        }
+
+        yb += (NW/4)*QK8_0;
+    }
+
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const float tot = simd_sum(sumf[row]);
+        const int r = first_row + row;
+        if (tiisg == 0 && r < args.ne01) {
+            device const float * p  = (device const float *) (past   + (uint64_t) r * args.nbp1);
+            device const float * wc = (device const float *) (conv_w + (uint64_t) r * args.nbw1);
+            device       float * st = (device       float *) (state  + (uint64_t) r * args.nbs1);
+
+            float win[8];
+            for (int k = 0; k < args.nc - 1; ++k) {
+                win[k] = p[k];
+            }
+            win[args.nc - 1] = tot;
+
+            float y_conv = 0.0f;
+            for (int k = 0; k < args.nc; ++k) {
+                y_conv += win[k] * wc[k];
+            }
+            for (int k = 0; k < args.nc - 1; ++k) {
+                st[k] = win[k + 1];
+            }
+
+            if (args.has_add) {
+                y_conv += res[r];
+            }
+            dst[r] = y_conv;
+        }
+    }
+}
+
 // mat-vec kernel processing in chunks of float4
 // chpb - chunks per quantization block
 template<short r1ptg, typename q_t, short chpb, void (*deq_t4)(device const q_t *, short, thread float4 &) >

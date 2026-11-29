@@ -3087,11 +3087,79 @@ static int ggml_metal_op_mul_mat_q8_0_multi(ggml_metal_op_t ctx, int idx, int n_
     return n_fuse;
 }
 
+// fused Q8_0 mat-vec + short-conv state update + optional residual add (n_tokens == 1)
+static int ggml_metal_op_mul_mat_q8_0_conv_state(ggml_metal_op_t ctx, int idx, int n_fuse, bool has_add) {
+    GGML_ASSERT(n_fuse == (has_add ? 5 : 4));
+
+    ggml_tensor * mm   = ctx->node(idx + 0);
+    ggml_tensor * cat  = ctx->node(idx + 1);
+    ggml_tensor * cpy  = ctx->node(idx + 2);
+    ggml_tensor * conv = ctx->node(idx + 3);
+    ggml_tensor * dst  = has_add ? ctx->node(idx + 4) : conv;
+
+    ggml_tensor * past = cat->src[0];
+    ggml_tensor * w    = conv->src[1];
+    ggml_tensor * cell = cpy->src[1];
+
+    ggml_tensor * res = dst;
+    if (has_add) {
+        const bool src0_is_conv = dst->src[0] == conv || dst->src[0]->view_src == conv;
+        res = src0_is_conv ? dst->src[1] : dst->src[0];
+    }
+
+    const int32_t ne00 = (int32_t) mm->src[0]->ne[0];
+    const int32_t ne01 = (int32_t) mm->src[0]->ne[1];
+    const int32_t nc   = (int32_t) w->ne[0];
+
+    ggml_metal_kargs_mul_mv_conv_state args = {
+        /*.ne00    =*/ ne00,
+        /*.ne01    =*/ ne01,
+        /*.nb01    =*/ mm->src[0]->nb[1],
+        /*.nc      =*/ nc,
+        /*.has_add =*/ has_add ? 1 : 0,
+        /*.nbp1    =*/ past->nb[1],
+        /*.nbw1    =*/ w->nb[1],
+        /*.nbs1    =*/ (uint64_t) (nc - 1) * sizeof(float),
+    };
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_q8_0_conv_state(lib);
+
+    const int nr0 = pipeline.nr0;
+    const int nsg = pipeline.nsg;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(past),       3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),          4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cell),       5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        6);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        7);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0*nsg - 1)/(nr0*nsg), 1, 1, 32, nsg, 1);
+
+    return n_fuse;
+}
+
 // the generic mat-vec kernel, or its 2-row Q4_0 variant if nc
 static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     const int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI);
     if (n_fuse > 1) {
         return ggml_metal_op_mul_mat_q8_0_multi(ctx, idx, n_fuse);
+    }
+
+    const int n_fuse_conv_add = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_Q8_0_CONV_STATE_ADD);
+    if (n_fuse_conv_add > 1) {
+        return ggml_metal_op_mul_mat_q8_0_conv_state(ctx, idx, n_fuse_conv_add, true);
+    }
+
+    const int n_fuse_conv = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_Q8_0_CONV_STATE);
+    if (n_fuse_conv > 1) {
+        return ggml_metal_op_mul_mat_q8_0_conv_state(ctx, idx, n_fuse_conv, false);
     }
 
     ggml_tensor * op = ctx->node(idx);

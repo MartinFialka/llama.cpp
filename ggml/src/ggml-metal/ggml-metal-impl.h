@@ -590,6 +590,17 @@ typedef struct {
 typedef struct {
     int32_t  ne00;
     int32_t  ne01;
+    uint64_t nb01;
+    int32_t  nc;
+    int32_t  has_add;
+    uint64_t nbp1;
+    uint64_t nbw1;
+    uint64_t nbs1;
+} ggml_metal_kargs_mul_mv_conv_state;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
     int32_t  ne02;
     uint64_t nb00;
     uint64_t nb01;

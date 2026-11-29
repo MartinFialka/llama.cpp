@@ -10758,6 +10758,57 @@ struct test_mul_mat_q8_0_multi_fuse : public test_case {
     }
 };
 
+// Q8_0 MUL_MAT + short-conv state update (+ optional residual add) fusion
+struct test_mul_mat_q8_0_conv_state_fuse : public test_case {
+    const int64_t k;
+    const int64_t n_ch;
+    const int64_t nc;
+    const bool has_add;
+    const bool in_place;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_Q8_0_CONV_STATE_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(k, n_ch, nc, has_add, in_place);
+    }
+
+    test_mul_mat_q8_0_conv_state_fuse(
+            int64_t k,
+            int64_t n_ch,
+            int64_t nc = 4,
+            bool has_add = true,
+            bool in_place = true)
+        : k(k), n_ch(n_ch), nc(nc), has_add(has_add), in_place(in_place) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w       = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n_ch);
+        ggml_tensor * x       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  k, 1);
+        ggml_tensor * state   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  (nc - 1) * n_ch, 1);
+        ggml_tensor * state_w = in_place ? state : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (nc - 1) * n_ch, 1);
+        ggml_tensor * conv_w  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  nc, n_ch);
+        ggml_tensor * res     = has_add ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ch, 1) : nullptr;
+
+        ggml_tensor * mm   = ggml_mul_mat(ctx, w, x);
+        ggml_tensor * past = ggml_reshape_3d(ctx, state, nc - 1, n_ch, 1);
+        ggml_tensor * inp  = ggml_transpose(ctx, ggml_reshape_3d(ctx, mm, n_ch, 1, 1));
+        ggml_tensor * cat  = ggml_concat(ctx, past, inp, 0);
+        ggml_tensor * last = ggml_view_3d(ctx, cat, nc - 1, n_ch, 1, cat->nb[1], cat->nb[2], sizeof(float));
+        ggml_tensor * cpy  = ggml_cpy(ctx, last, state_w);
+        ggml_tensor * conv = ggml_ssm_conv(ctx, cat, conv_w);
+        ggml_tensor * out  = has_add ? ggml_add(ctx, res, ggml_reshape_2d(ctx, conv, n_ch, 1)) : conv;
+
+        ggml_tensor * flat_st  = ggml_reshape_1d(ctx, cpy, (nc - 1) * n_ch);
+        ggml_tensor * flat_out = ggml_reshape_1d(ctx, out, n_ch);
+        return ggml_concat(ctx, flat_st, flat_out, 0);
+    }
+};
+
 // MUL_MAT(F32[16, n_bins], F32[16, n_head]) + FLASH_ATTN_EXT(fa_vec, n_q == 1) inline ibias fusion
 struct test_fa_ibias_proj_fuse : public test_case {
     const ggml_type type_kv;
@@ -13110,6 +13161,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(2304, {3072, 384, 3072, 1024, 1024}));
         test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(256, {16, 24, 32}, 1, true));
         test_cases.emplace_back(new test_mul_mat_q8_0_multi_fuse(256, {32, 64, 48}, 2, false));
+        for (bool has_add : {false, true}) {
+            for (bool in_place : {true, false}) {
+                test_cases.emplace_back(new test_mul_mat_q8_0_conv_state_fuse(3072, 2304, 4, has_add, in_place));
+                test_cases.emplace_back(new test_mul_mat_q8_0_conv_state_fuse(256,  131,  4, has_add, in_place));
+                test_cases.emplace_back(new test_mul_mat_q8_0_conv_state_fuse(256,  64,   3, has_add, in_place));
+            }
+        }
         test_cases.emplace_back(new test_fa_ibias_proj_fuse(GGML_TYPE_F16,  128, 8, 3, 256, 1025, true));
         test_cases.emplace_back(new test_fa_ibias_proj_fuse(GGML_TYPE_F16,  128, 8, 3, 1024, 1025, false));
         test_cases.emplace_back(new test_fa_ibias_proj_fuse(GGML_TYPE_Q8_0, 128, 8, 3, 256, 1025, true));
