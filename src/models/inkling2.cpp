@@ -754,16 +754,24 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
             }
         } else if (n_tokens == 1) {
-            // one query: gather its bias rows, then project straight into the [n_kv, 1, n_head] bias,
-            // and its per-query sink is a per-head sink of the attention
+            // one query: its per-query sink is a per-head sink of the attention
             ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
-            const int64_t n_kv = rel_pos->ne[0];
-            ggml_tensor * table = rel_table ? rel_table : ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
-            ggml_tensor * kq_b = ggml_mul_mat(ctx0, ggml_get_rows(ctx0, table, rel_pos), Rcur);
-            kq_b = ggml_reshape_4d(ctx0, kq_b, n_kv, 1, n_head, 1);
-            cb(kq_b, "kq_b", il);
-            cur = build_attn(inp, nullptr, nullptr, Qcur, Kcur, Vcur, kq_b, ggml_reshape_1d(ctx0, sinks, n_head),
-                    kq_scale, il, 0, /*bias_is_dense =*/ true);
+            ggml_tensor * table   = rel_table ? rel_table : ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
+            if (cparams.flash_attn) {
+                // project the compact bias table [n_bins, n_head, 1] and let FA index it directly in F32
+                // (backends without indexed bias automatically fall back to dense_bias_mask in build_attn_mha)
+                table = ggml_mul_mat(ctx0, table, Rcur);
+                cb(table, "kq_b_table", il);
+                cur = build_attn(inp, nullptr, nullptr, Qcur, Kcur, Vcur, table, ggml_reshape_1d(ctx0, sinks, n_head),
+                        kq_scale, il);
+            } else {
+                const int64_t n_kv = rel_pos->ne[0];
+                ggml_tensor * kq_b = ggml_mul_mat(ctx0, ggml_get_rows(ctx0, table, rel_pos), Rcur);
+                kq_b = ggml_reshape_4d(ctx0, kq_b, n_kv, 1, n_head, 1);
+                cb(kq_b, "kq_b", il);
+                cur = build_attn(inp, nullptr, nullptr, Qcur, Kcur, Vcur, kq_b, ggml_reshape_1d(ctx0, sinks, n_head),
+                        kq_scale, il, 0, /*bias_is_dense =*/ true);
+            }
         } else {
             // project before gathering: only the gathered bias is n_kv x n_tokens x n_head
             ggml_tensor * table = ggml_mul_mat(ctx0, rel_table ? rel_table : ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
