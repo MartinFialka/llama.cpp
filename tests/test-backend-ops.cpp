@@ -5964,6 +5964,7 @@ struct test_conv_chain_fuse : public test_case {
     const int64_t n_head; // 0: no dynamic taps
     const int64_t K;      // 0: CPY store, else SET_ROWS into K rollback slots
     const bool    in_place;
+    const bool    add_res; // when true (and n_head == 0): folded conv + trailing residual ADD (CONV_STATE_ADD)
 
     ggml_tensor * store = nullptr;
     ggml_tensor * res   = nullptr;
@@ -5978,13 +5979,14 @@ struct test_conv_chain_fuse : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { store, res }; }
 
     std::string vars() override {
-        return VARS_TO_STR6(C, T, ns, nc, n_head, K) + (in_place ? ",in_place=1" : "");
+        return VARS_TO_STR6(C, T, ns, nc, n_head, K) + (in_place ? ",in_place=1" : "") + (add_res ? ",add_res=1" : "");
     }
 
     test_conv_chain_fuse(int64_t C = 256, int64_t T = 1, int64_t ns = 1, int64_t nc = 4, int64_t n_head = 0, int64_t K = 0,
-            bool in_place = false)
-        : C(C), T(T), ns(ns), nc(nc), n_head(n_head), K(K), in_place(in_place) {
+            bool in_place = false, bool add_res = false)
+        : C(C), T(T), ns(ns), nc(nc), n_head(n_head), K(K), in_place(in_place), add_res(add_res) {
         GGML_ASSERT(!in_place || K == 0);
+        GGML_ASSERT(!add_res || n_head == 0);
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -6049,6 +6051,13 @@ struct test_conv_chain_fuse : public test_case {
         }
 
         ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T*ns);
+        if (add_res) {
+            ggml_tensor * skip = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T*ns);
+            ggml_set_name(skip, "skip");
+            res = ggml_add(ctx, skip, out);
+            ggml_set_name(res, "out");
+            return res;
+        }
         if (dyn) {
             ggml_tensor * d3 = ggml_reshape_3d(ctx, dyn, nc, n_head, T*ns);
             ggml_tensor * xt = ggml_cont(ctx, ggml_transpose(ctx, x));
@@ -13300,6 +13309,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, {128, 8, 2, 1}, eps));
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, {16, 24, 2, 1}, eps));
         }
+        for (int64_t T : {1, 4}) {
+            for (bool ip : {false, true}) {
+                test_cases.emplace_back(new test_conv_chain_fuse(1024, T, 1, 4, 8, 0, ip));
+                test_cases.emplace_back(new test_conv_chain_fuse(1024, T, 2, 4, 8, 0, ip));
+                test_cases.emplace_back(new test_conv_chain_fuse(2304, T, 1, 4, 0, 0, ip, true));
+                test_cases.emplace_back(new test_conv_chain_fuse(2304, T, 2, 4, 0, 0, ip, true));
+            }
+        }
+        test_cases.emplace_back(new test_conv_chain_fuse(384, 2, 3, 3, 8, 0, true));
         return test_cases;
     }
     std::default_random_engine rng(0);
@@ -14771,6 +14789,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_conv_chain_fuse(1024, T, 2, 4, n_head, 0, true));
         }
         test_cases.emplace_back(new test_conv_chain_fuse(384, 2, 3, 3, n_head, 0, true));
+    }
+    // folded conv + trailing residual ADD (CONV_STATE_ADD)
+    for (int64_t T : { 1, 4, 32 }) {
+        for (bool ip : { false, true }) {
+            test_cases.emplace_back(new test_conv_chain_fuse(2304, T, 1, 4, 0, 0, ip, true));
+            test_cases.emplace_back(new test_conv_chain_fuse(2304, T, 2, 4, 0, 0, ip, true));
+        }
     }
 
     // fused ssm_conv + (optional) bias_add + silu. The bias-only graph (no silu) is intentionally

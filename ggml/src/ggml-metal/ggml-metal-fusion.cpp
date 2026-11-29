@@ -287,8 +287,17 @@ static bool ggml_metal_fusion_check_gdn_cache(
     return true;
 }
 
-// CONCAT + CPY + SSM_CONV: x = [past, input^T] along the window, the cpy stores the last nc - 1 columns of x into the
-// recurrent state, the conv reads x. the fused kernel never materializes x
+static int32_t ggml_metal_fusion_use_count(const ggml_cgraph * gf, const ggml_tensor * t) {
+    const size_t pos = ggml_hash_find(&gf->visited_hash_set, t);
+    if (!ggml_bitset_get(gf->visited_hash_set.used, pos)) {
+        return 0;
+    }
+    return gf->use_counts[pos];
+}
+
+// CONCAT + CPY + SSM_CONV (+ optional ADD, or dynamic per-head taps + residual + scale):
+// x = [past, input^T] along the window, the cpy stores the last nc - 1 columns of x into the
+// recurrent state, the conv reads x. the fused kernel elides x writes when x has no external users.
 static bool ggml_metal_fusion_check_conv_state(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -296,8 +305,6 @@ static bool ggml_metal_fusion_check_conv_state(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
-    GGML_UNUSED(fusion);
-    GGML_UNUSED(gf);
     GGML_UNUSED(node_idxs);
     GGML_UNUSED(idx);
     GGML_UNUSED(mode);
@@ -315,9 +322,11 @@ static bool ggml_metal_fusion_check_conv_state(
     if (past->type != GGML_TYPE_F32 || inp->type != GGML_TYPE_F32 || past->nb[0] != sizeof(float) || cat->ne[3] != 1) {
         return false;
     }
-    const int64_t nc = w->ne[0];
+    const int64_t nc   = w->ne[0];
+    const int64_t n_ch = cat->ne[1];
+    const int64_t n_s  = cat->ne[2];
     if (conv->src[0] != cat || conv->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
-            nc < 2 || nc > 8 || past->ne[0] != nc - 1 || w->ne[1] != cat->ne[1]) {
+            nc < 2 || nc > 8 || past->ne[0] != nc - 1 || w->ne[1] != n_ch) {
         return false;
     }
     const int64_t n_t = inp->ne[0];
@@ -325,14 +334,155 @@ static bool ggml_metal_fusion_check_conv_state(
     // the cpy stores the last nc - 1 columns of x
     const ggml_tensor * last = cpy->src[0];
     const ggml_tensor * cell = cpy->src[1];
-    if ((cpy->flags & GGML_TENSOR_FLAG_OUTPUT) || last->view_src != cat || last->view_offs != n_t*sizeof(float) ||
-            last->ne[0] != nc - 1 || last->ne[1] != cat->ne[1] || last->ne[2] != cat->ne[2] || last->ne[3] != 1 ||
+    if ((cpy->flags & GGML_TENSOR_FLAG_OUTPUT) || last->view_src != cat || last->view_offs != (size_t) n_t*sizeof(float) ||
+            last->ne[0] != nc - 1 || last->ne[1] != n_ch || last->ne[2] != n_s || last->ne[3] != 1 ||
             last->nb[1] != cat->nb[1] || last->nb[2] != cat->nb[2]) {
         return false;
     }
-    if (cell->type != GGML_TYPE_F32 || cell->nb[0] != sizeof(float) || cell->ne[0] != (nc - 1)*cat->ne[1] ||
-            cell->ne[1] != cat->ne[2] || cell->ne[2] != 1 || cell->ne[3] != 1) {
+    if (cell->type != GGML_TYPE_F32 || cell->nb[0] != sizeof(float) || cell->ne[0] != (nc - 1)*n_ch ||
+            cell->ne[1] != n_s || cell->ne[2] != 1 || cell->ne[3] != 1) {
         return false;
+    }
+
+    auto is_sole_view_of = [&](const ggml_tensor * s, const ggml_tensor * base) -> bool {
+        if (s == base) {
+            return true;
+        }
+        return s->view_src == base && s->view_offs == 0 && ggml_is_contiguous(s) &&
+            ggml_nelements(s) == ggml_nelements(base) &&
+            !(s->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+            ggml_metal_fusion_use_count(gf, s) == 1;
+    };
+
+    if (fusion->id == GGML_METAL_FUSION_CONV_STATE_ADD) {
+        const ggml_tensor * add = nodes[3];
+        if ((conv->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_metal_fusion_use_count(gf, conv) != 1) {
+            return false;
+        }
+        if (add->type != GGML_TYPE_F32 || !ggml_is_contiguous(add) ||
+                add->ne[0] != n_ch || add->ne[1] != n_t*n_s || add->ne[2] != 1 || add->ne[3] != 1) {
+            return false;
+        }
+        const ggml_tensor * res = nullptr;
+        if (is_sole_view_of(add->src[0], conv)) {
+            res = add->src[1];
+        } else if (is_sole_view_of(add->src[1], conv)) {
+            res = add->src[0];
+        } else {
+            return false;
+        }
+        if (res->type != GGML_TYPE_F32 || !ggml_are_same_shape(res, add) || res->nb[0] != sizeof(float)) {
+            return false;
+        }
+        return true;
+    }
+
+    if (fusion->id == GGML_METAL_FUSION_CONV_STATE_DYN) {
+        const int n_ops = (int) fusion->ops.size();
+        if (n_ops != 6 + 2*nc) {
+            return false;
+        }
+        if ((conv->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_metal_fusion_use_count(gf, conv) != 1) {
+            return false;
+        }
+
+        // xt = cont(transpose(x))
+        const ggml_tensor * xt = nodes[3];
+        if ((xt->flags & GGML_TENSOR_FLAG_OUTPUT) || xt->type != GGML_TYPE_F32 ||
+                ggml_metal_fusion_use_count(gf, xt) != nc ||
+                xt->ne[0] != n_ch || xt->ne[1] != nc - 1 + n_t || xt->ne[2] != n_s || xt->ne[3] != 1) {
+            return false;
+        }
+        const ggml_tensor * xt_src = xt->src[0];
+        if (!xt_src || xt_src->op != GGML_OP_TRANSPOSE || xt_src->view_src != cat || xt_src->view_offs != 0 ||
+                ggml_metal_fusion_use_count(gf, xt_src) != 1) {
+            return false;
+        }
+
+        const ggml_tensor * dyn_src  = nullptr;
+        size_t              dyn_offs = 0;
+        uint64_t            dyn_nb1  = 0;
+        uint64_t            dyn_nb2  = 0;
+        int64_t             n_heads  = 0;
+        for (int64_t lag = 0; lag < nc; ++lag) {
+            const ggml_tensor * mul = nodes[4 + 2*lag];
+            const ggml_tensor * add = nodes[5 + 2*lag];
+            if ((mul->flags & GGML_TENSOR_FLAG_OUTPUT) || mul->type != GGML_TYPE_F32 ||
+                    ggml_metal_fusion_use_count(gf, mul) != 1 ||
+                (add->flags & GGML_TENSOR_FLAG_OUTPUT) || add->type != GGML_TYPE_F32 ||
+                    ggml_metal_fusion_use_count(gf, add) != 1) {
+                return false;
+            }
+
+            const ggml_tensor * win = mul->src[0]->view_src == xt ? mul->src[0] : mul->src[1];
+            const ggml_tensor * tap = win == mul->src[0] ? mul->src[1] : mul->src[0];
+            if (win->view_src != xt || win->ne[2] != n_t || win->ne[3] != n_s ||
+                    win->ne[0] <= 0 || win->ne[1] <= 0 || win->ne[0]*win->ne[1] != n_ch ||
+                    win->nb[0] != sizeof(float) || win->nb[1] != (size_t) win->ne[0]*xt->nb[0] ||
+                    win->nb[2] != xt->nb[1] || win->nb[3] != xt->nb[2] ||
+                    win->view_offs != (size_t) (nc - 1 - lag)*xt->nb[1]) {
+                return false;
+            }
+            if (tap->type != GGML_TYPE_F32 || tap->ne[0] != 1 || tap->ne[1] != win->ne[1] ||
+                    tap->ne[2] != n_t || tap->ne[3] != n_s || !tap->view_src || tap->nb[0] != sizeof(float)) {
+                return false;
+            }
+            if (lag == 0) {
+                dyn_src  = tap->view_src;
+                dyn_offs = tap->view_offs;
+                dyn_nb1  = tap->nb[1];
+                dyn_nb2  = tap->nb[2];
+                n_heads  = win->ne[1];
+                if (dyn_nb1 < (size_t) nc*sizeof(float) || tap->nb[3] != (size_t) n_t*dyn_nb2) {
+                    return false;
+                }
+            } else if (tap->view_src != dyn_src || win->ne[1] != n_heads ||
+                    tap->view_offs != dyn_offs + (size_t) lag*sizeof(float) ||
+                    tap->nb[1] != dyn_nb1 || tap->nb[2] != dyn_nb2 || tap->nb[3] != (size_t) n_t*dyn_nb2) {
+                return false;
+            }
+
+            const ggml_tensor * prev = lag == 0 ? conv : nodes[5 + 2*(lag - 1)];
+            const bool match_01 = is_sole_view_of(add->src[0], prev) && is_sole_view_of(add->src[1], mul);
+            const bool match_10 = is_sole_view_of(add->src[1], prev) && is_sole_view_of(add->src[0], mul);
+            if (!match_01 && !match_10) {
+                return false;
+            }
+        }
+
+        // residual add: add(cur, out) where inp == transpose(reshape_3d(cur))
+        const ggml_tensor * add_res  = nodes[4 + 2*nc];
+        const ggml_tensor * prev_add = nodes[3 + 2*nc];
+        if ((add_res->flags & GGML_TENSOR_FLAG_OUTPUT) || add_res->type != GGML_TYPE_F32 ||
+                ggml_metal_fusion_use_count(gf, add_res) != 1 ||
+                inp->op != GGML_OP_TRANSPOSE || !inp->view_src) {
+            return false;
+        }
+        const ggml_tensor * cur = nullptr;
+        if (add_res->src[0] == prev_add) {
+            cur = add_res->src[1];
+        } else if (add_res->src[1] == prev_add) {
+            cur = add_res->src[0];
+        } else {
+            return false;
+        }
+        const bool same_cur =
+            (cur == inp->view_src && inp->view_offs == 0) ||
+            (cur->view_src && cur->view_src == inp->view_src && cur->view_offs == inp->view_offs);
+        if (!same_cur || cur->ne[0] != n_ch || cur->ne[1] != n_t*n_s || cur->ne[2] != 1 || cur->ne[3] != 1 ||
+                cur->nb[0] != sizeof(float)) {
+            return false;
+        }
+
+        // final scale: scale(add_res, s) with bias == 0
+        const ggml_tensor * sc = nodes[5 + 2*nc];
+        if (sc->src[0] != add_res || sc->src[1] != nullptr || sc->type != GGML_TYPE_F32 || !ggml_is_contiguous(sc) ||
+                sc->ne[0] != n_ch || sc->ne[1] != n_t*n_s || sc->ne[2] != 1 || sc->ne[3] != 1 ||
+                ggml_get_op_params_f32(sc, 1) != 0.0f) {
+            return false;
+        }
+
+        return true;
     }
 
     return true;
@@ -887,7 +1037,29 @@ static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_O
 static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
 
 static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
-static const std::vector<ggml_op> ops_conv_state    = { GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV };
+static const std::vector<ggml_op> ops_conv_state       = { GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV };
+static const std::vector<ggml_op> ops_conv_state_add   = { GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_conv_state_dyn_2 = {
+    GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_CONT,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_ADD, GGML_OP_SCALE,
+};
+static const std::vector<ggml_op> ops_conv_state_dyn_3 = {
+    GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_CONT,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_ADD, GGML_OP_SCALE,
+};
+static const std::vector<ggml_op> ops_conv_state_dyn_4 = {
+    GGML_OP_CONCAT, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_CONT,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_MUL, GGML_OP_ADD,
+    GGML_OP_ADD, GGML_OP_SCALE,
+};
 
 static const std::vector<ggml_op> ops_moe_reduce_2 = {
     GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_ADD
@@ -969,7 +1141,11 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
-    { GGML_METAL_FUSION_CONV_STATE, ops_conv_state, {}, true, ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE,     ops_conv_state,       {}, true, ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_ADD, ops_conv_state_add,   {}, true, ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_DYN, ops_conv_state_dyn_2, {}, true, ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_DYN, ops_conv_state_dyn_3, {}, true, ggml_metal_fusion_check_conv_state },
+    { GGML_METAL_FUSION_CONV_STATE_DYN, ops_conv_state_dyn_4, {}, true, ggml_metal_fusion_check_conv_state },
 };
 
 // ---- alloc deps -----------------------------------------------------------

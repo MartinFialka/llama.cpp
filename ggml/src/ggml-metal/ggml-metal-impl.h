@@ -729,19 +729,24 @@ typedef struct {
 } ggml_metal_kargs_depth_mix;
 
 typedef struct {
-    int32_t  n_ch;  // channels
-    int32_t  n_t;   // tokens per sequence
-    uint64_t nbp1;  // past, per channel (contiguous along the window)
-    uint64_t nbp2;  // past, per sequence
-    uint64_t nbi0;  // input, per token
-    uint64_t nbi1;  // input, per channel
-    uint64_t nbi2;  // input, per sequence
-    uint64_t nbw1;  // weight, per channel
-    uint64_t nb1;   // dst, per token
-    uint64_t nb2;   // dst, per sequence
-    uint64_t nbs1;  // state cell, per sequence
-    uint64_t nbx1;  // x = the concat, per channel (contiguous along the window)
-    uint64_t nbx2;  // x, per sequence
+    int32_t  n_ch;      // channels
+    int32_t  n_t;       // tokens per sequence
+    int32_t  head_dim;  // channels per head (for dynamic taps)
+    float    scale;     // output scale (for dynamic taps + residual + scale)
+    uint64_t nbp1;      // past, per channel (contiguous along the window)
+    uint64_t nbp2;      // past, per sequence
+    uint64_t nbi0;      // input, per token
+    uint64_t nbi1;      // input, per channel
+    uint64_t nbi2;      // input, per sequence
+    uint64_t nbw1;      // weight, per channel
+    uint64_t nb1;       // dst, per token
+    uint64_t nb2;       // dst, per sequence
+    uint64_t nbs1;      // state cell, per sequence
+    uint64_t nbx1;      // x = the concat, per channel (contiguous along the window)
+    uint64_t nbx2;      // x, per sequence
+    uint64_t nbd1;      // dynamic taps, per head (contiguous along nc)
+    uint64_t nbd2;      // dynamic taps, per token (s*n_t + t)
+    uint64_t nbr1;      // residual add, per token (s*n_t + t)
 } ggml_metal_kargs_conv_state;
 
 typedef struct {

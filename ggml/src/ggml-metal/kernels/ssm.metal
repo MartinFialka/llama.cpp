@@ -475,6 +475,10 @@ kernel void kernel_ssm_scan_ssd_mma_f32(
     }
 }
 
+constant bool FC_conv_state_write_x [[function_constant(FC_SSM_CONV + 3)]];
+constant bool FC_conv_state_dyn     [[function_constant(FC_SSM_CONV + 4)]];
+constant bool FC_conv_state_add     [[function_constant(FC_SSM_CONV + 5)]];
+
 // short conv over [past, input] with the state store (GGML_METAL_FUSION_CONV_STATE): one thread per channel and sequence
 kernel void kernel_conv_state_f32(
         constant ggml_metal_kargs_conv_state & args,
@@ -484,6 +488,8 @@ kernel void kernel_conv_state_f32(
         device       char * dst,
         device       char * state,
         device       char * x,
+        device const char * dyn,
+        device const char * res,
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]) {
@@ -494,23 +500,38 @@ kernel void kernel_conv_state_f32(
     }
 
     const int nc = FC_ssm_conv_nc;
+    const int h  = FC_conv_state_dyn ? (c / args.head_dim) : 0;
 
     float win[8];
     device const float * p  = (device const float *) (past + c*args.nbp1 + s*args.nbp2);
-    device       float * xc = (device       float *) (x    + c*args.nbx1 + s*args.nbx2);
+    device       float * xc = FC_conv_state_write_x ? (device float *) (x + c*args.nbx1 + s*args.nbx2) : nullptr;
     for (int k = 0; k < nc - 1; ++k) {
         win[k] = p[k];
-        xc[k]  = win[k];
+        if (FC_conv_state_write_x) {
+            xc[k] = win[k];
+        }
     }
     device const float * wc = (device const float *) (w + c*args.nbw1);
 
     for (int t = 0; t < args.n_t; ++t) {
         win[nc - 1] = *((device const float *) (inp + t*args.nbi0 + c*args.nbi1 + s*args.nbi2));
-        xc[nc - 1 + t] = win[nc - 1];
+        if (FC_conv_state_write_x) {
+            xc[nc - 1 + t] = win[nc - 1];
+        }
 
         float sumf = 0.0f;
         for (int k = 0; k < nc; ++k) {
             sumf += win[k] * wc[k];
+        }
+        if (FC_conv_state_dyn) {
+            device const float * dt = (device const float *) (dyn + (s*args.n_t + t)*args.nbd2 + h*args.nbd1);
+            for (int k = 0; k < nc; ++k) {
+                sumf += win[k] * dt[nc - 1 - k];
+            }
+            sumf = (win[nc - 1] + sumf) * args.scale;
+        }
+        if (FC_conv_state_add) {
+            sumf += *((device const float *) (res + (s*args.n_t + t)*args.nbr1 + c*sizeof(float)));
         }
         *((device float *) (dst + c*sizeof(float) + t*args.nb1 + s*args.nb2)) = sumf;
 
