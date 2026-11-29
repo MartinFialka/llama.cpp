@@ -10506,6 +10506,74 @@ struct test_l2_norm : public test_case {
     }
 };
 
+// SIGMOID + MUL fusion
+struct test_sigmoid_mul_fuse : public test_case {
+    const std::array<int64_t, 4> ne;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SIGMOID_MUL_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR1(ne);
+    }
+
+    test_sigmoid_mul_fuse(std::array<int64_t, 4> ne = {3072, 1, 1, 1}) : ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gate  = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * other = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(gate, "gate");
+        ggml_set_name(other, "other");
+        ggml_tensor * out = ggml_mul(ctx, other, ggml_sigmoid(ctx, gate));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// MUL + L2_NORM (+ optional MUL) fusion
+struct test_mul_l2_norm_fuse : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float eps;
+    const int   post_mode; // 0: none, 1: scalar [1, 1, ne[2], 1] (tau), 2: per-row [ne[0], ne[1], 1, 1]
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_L2_NORM_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, eps, post_mode);
+    }
+
+    test_mul_l2_norm_fuse(std::array<int64_t, 4> ne = {128, 24, 2, 1}, float eps = 22.627417f, int post_mode = 0)
+        : ne(ne), eps(eps), post_mode(post_mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], ne[1]);
+        ggml_set_name(x, "x");
+        ggml_set_name(w, "w");
+        ggml_tensor * out = ggml_l2_norm(ctx, ggml_mul(ctx, x, w), eps);
+        if (post_mode == 1) {
+            ggml_tensor * tau = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, ne[2]);
+            ggml_set_name(tau, "tau");
+            out = ggml_mul(ctx, out, tau);
+        } else if (post_mode == 2) {
+            ggml_tensor * p = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], ne[1]);
+            ggml_set_name(p, "p");
+            out = ggml_mul(ctx, out, p);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_ACC
 struct test_acc : public test_case {
     const ggml_type type;
@@ -13318,6 +13386,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
         test_cases.emplace_back(new test_conv_chain_fuse(384, 2, 3, 3, 8, 0, true));
+        test_cases.emplace_back(new test_sigmoid_mul_fuse({3072, 1, 1, 1}));
+        test_cases.emplace_back(new test_sigmoid_mul_fuse({3072, 4, 1, 1}));
+        test_cases.emplace_back(new test_sigmoid_mul_fuse({127, 3, 1, 1}));
+        for (int post_mode : {0, 1, 2}) {
+            test_cases.emplace_back(new test_mul_l2_norm_fuse({128, 24, 2, 1}, 22.627417f, post_mode));
+            test_cases.emplace_back(new test_mul_l2_norm_fuse({16,  24, 2, 1}, 8.0f,       post_mode));
+            test_cases.emplace_back(new test_mul_l2_norm_fuse({512,  4, 2, 1}, 22.627417f, post_mode));
+            test_cases.emplace_back(new test_mul_l2_norm_fuse({19,   5, 2, 1}, 8.0f,       post_mode));
+        }
         return test_cases;
     }
     std::default_random_engine rng(0);

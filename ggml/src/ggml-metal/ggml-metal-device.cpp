@@ -2338,6 +2338,35 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm(ggml_met
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul(ggml_metal_library_t lib, bool is_c4) {
+    const char * name = is_c4 ? "kernel_sigmoid_mul_f32_4" : "kernel_sigmoid_mul_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    res.c4 = is_c4;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_l2_norm(ggml_metal_library_t lib, bool is_c4, bool post_mul) {
+    const char * name = post_mul
+        ? (is_c4 ? "kernel_mul_l2_norm_mul_f32_4" : "kernel_mul_l2_norm_mul_f32")
+        : (is_c4 ? "kernel_mul_l2_norm_f32_4"     : "kernel_mul_l2_norm_f32");
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    res.c4   = is_c4;
+    res.smem = 32*sizeof(float);
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_metal_library_t lib, const ggml_tensor * op) {
     assert(op->op == GGML_OP_DEPTH_MIX);
     GGML_UNUSED(op);

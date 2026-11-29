@@ -236,6 +236,84 @@ typedef decltype(kernel_l2_norm_impl<float, float>) kernel_l2_norm_t;
 template [[host_name("kernel_l2_norm_f32_f32")]]   kernel kernel_l2_norm_t kernel_l2_norm_impl<float,  float>;
 template [[host_name("kernel_l2_norm_f32_f32_4")]] kernel kernel_l2_norm_t kernel_l2_norm_impl<float4, float4>;
 
+template <typename T, bool POST_MUL>
+kernel void kernel_mul_l2_norm_impl(
+        constant ggml_metal_kargs_mul_l2_norm & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * src2,
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i03 = tgpig.z;
+    const int i02 = tgpig.y;
+    const int i01 = tgpig.x;
+
+    device const T * x = (device const T *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
+    device const T * w = (device const T *) (src1 + (i03%args.ne13)*args.nb13 + (i02%args.ne12)*args.nb12 + (i01%args.ne11)*args.nb11);
+    device       T * y = (device       T *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1);
+
+    float sumf = 0.0f;
+    T v0 = T(0.0f);
+    if (args.ne00 <= ntg.x) {
+        if (tpitg.x < args.ne00) {
+            v0 = x[tpitg.x] * w[tpitg.x];
+            sumf = dot(v0, v0);
+        }
+    } else {
+        for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+            const T v = x[i00] * w[i00];
+            sumf += dot(v, v);
+        }
+    }
+    sumf = simd_sum(sumf);
+
+    if (ntg.x > N_SIMDWIDTH) {
+        if (sgitg == 0) {
+            shmem_f32[tiisg] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tiisg == 0) {
+            shmem_f32[sgitg] = sumf;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sumf = simd_sum(shmem_f32[tiisg]);
+    }
+
+    float scale = 1.0f / max(sqrt(sumf), args.eps);
+    device const T * p = nullptr;
+    if (POST_MUL) {
+        device const char * p_row = src2 + (i03%args.ne23)*args.nb23 + (i02%args.ne22)*args.nb22 + (i01%args.ne21)*args.nb21;
+        if (args.ne20 == 1) {
+            scale *= *((device const float *) p_row);
+        } else {
+            p = (device const T *) p_row;
+        }
+    }
+
+    if (args.ne00 <= ntg.x) {
+        if (tpitg.x < args.ne00) {
+            y[tpitg.x] = (POST_MUL && args.ne20 != 1) ? (v0 * scale) * p[tpitg.x] : v0 * scale;
+        }
+    } else {
+        for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
+            const T v = (x[i00] * w[i00]) * scale;
+            y[i00] = (POST_MUL && args.ne20 != 1) ? v * p[i00] : v;
+        }
+    }
+}
+
+typedef decltype(kernel_mul_l2_norm_impl<float, false>) kernel_mul_l2_norm_t;
+
+template [[host_name("kernel_mul_l2_norm_f32")]]       kernel kernel_mul_l2_norm_t kernel_mul_l2_norm_impl<float,  false>;
+template [[host_name("kernel_mul_l2_norm_f32_4")]]     kernel kernel_mul_l2_norm_t kernel_mul_l2_norm_impl<float4, false>;
+template [[host_name("kernel_mul_l2_norm_mul_f32")]]   kernel kernel_mul_l2_norm_t kernel_mul_l2_norm_impl<float,  true>;
+template [[host_name("kernel_mul_l2_norm_mul_f32_4")]] kernel kernel_mul_l2_norm_t kernel_mul_l2_norm_impl<float4, true>;
+
 constant bool FC_group_norm_flat [[function_constant(FC_GROUP_NORM + 0)]];
 
 kernel void kernel_group_norm_f32(
