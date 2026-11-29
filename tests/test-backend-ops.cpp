@@ -2617,24 +2617,85 @@ struct test_ink_situ : public test_case {
     }
 };
 
+struct test_ink_get_rows_situ_fuse : public test_case {
+    const int64_t n_ff;
+    const int64_t n_expert;
+    const int64_t n_expert_used;
+    const int64_t n_tokens;
+    const float beta;
+    const float lb;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GET_ROWS_SITU_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override { return VARS_TO_STR6(n_ff, n_expert, n_expert_used, n_tokens, beta, lb); }
+
+    test_ink_get_rows_situ_fuse(int64_t n_ff = 1152, int64_t n_expert = 128, int64_t n_expert_used = 8, int64_t n_tokens = 1, float beta = 4.0f, float lb = 25.0f)
+        : n_ff(n_ff), n_expert(n_expert), n_expert_used(n_expert_used), n_tokens(n_tokens), beta(beta), lb(lb) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gu = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff * 2, n_expert_used, n_tokens);
+        ggml_tensor * a  = ggml_view_3d(ctx, gu, n_ff, n_expert_used, n_tokens, gu->nb[1], gu->nb[2], 0);
+        ggml_tensor * b  = ggml_view_3d(ctx, gu, n_ff, n_expert_used, n_tokens, gu->nb[1], gu->nb[2], n_ff * ggml_element_size(gu));
+        ggml_tensor * st = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert, n_tokens);
+        ggml_tensor * id_full = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_tokens);
+        ggml_tensor * ids = ggml_view_2d(ctx, id_full, n_expert_used, n_tokens, id_full->nb[1], 0);
+        ggml_tensor * rs  = ggml_get_rows(ctx, st, ids);
+        return ggml_situ_scaled(ctx, a, b, rs, beta, lb);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                if (ggml_is_view(t)) {
+                    continue;
+                }
+                std::vector<int32_t> vals(ggml_nelements(t));
+                for (size_t i = 0; i < vals.size(); ++i) {
+                    vals[i] = (int32_t) ((i * 7 + 3) % (size_t) n_expert);
+                }
+                ggml_backend_tensor_set(t, vals.data(), 0, vals.size() * sizeof(int32_t));
+            } else if (t->ne[0] == 1) {
+                init_tensor_uniform(t, 0.25f, 4.0f);
+            } else {
+                init_tensor_uniform(t, -60.f, 60.f);
+            }
+        }
+    }
+};
+
 struct test_ink_moe_reduce_conv_add : public test_case {
     const int64_t n_embd;
     const int64_t n_expert_used;
     const int64_t nc;
     const bool in_place;
+    const bool inline_scale;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return inline_scale ? "MOE_REDUCE_CONV_ADD_SCALE_FUSE" : "MOE_REDUCE_CONV_ADD_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR4(n_embd, n_expert_used, nc, in_place);
+        return VARS_TO_STR5(n_embd, n_expert_used, nc, in_place, inline_scale);
     }
 
     test_ink_moe_reduce_conv_add(
             int64_t n_embd = 2304,
             int64_t n_expert_used = 8,
             int64_t nc = 4,
-            bool in_place = true)
-        : n_embd(n_embd), n_expert_used(n_expert_used), nc(nc), in_place(in_place) {}
+            bool in_place = true,
+            bool inline_scale = false)
+        : n_embd(n_embd), n_expert_used(n_expert_used), nc(nc), in_place(in_place), inline_scale(inline_scale) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_expert = 128;
         ggml_tensor * experts = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_expert_used, 1);
         ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert_used, 1);
         ggml_tensor * state   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (nc - 1) * n_embd, 1);
@@ -2642,7 +2703,16 @@ struct test_ink_moe_reduce_conv_add : public test_case {
         ggml_tensor * conv_w  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, n_embd);
         ggml_tensor * res     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
 
-        ggml_tensor * weighted = ggml_mul(ctx, experts, weights);
+        ggml_tensor * w_eff = weights;
+        if (inline_scale) {
+            ggml_tensor * st      = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert, 1);
+            ggml_tensor * id_full = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, 1);
+            ggml_tensor * ids     = ggml_view_2d(ctx, id_full, n_expert_used, 1, id_full->nb[1], 0);
+            ggml_tensor * down_s  = ggml_get_rows(ctx, st, ids);
+            w_eff = ggml_mul(ctx, weights, down_s);
+        }
+
+        ggml_tensor * weighted = ggml_mul(ctx, experts, w_eff);
         ggml_tensor * views[8] = { nullptr };
         for (int64_t i = 0; i < n_expert_used; ++i) {
             views[i] = ggml_view_2d(ctx, weighted, n_embd, 1, weighted->nb[2], i * weighted->nb[1]);
@@ -2667,7 +2737,75 @@ struct test_ink_moe_reduce_conv_add : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            init_tensor_uniform(t, -1.0f, 1.0f);
+            if (t->type == GGML_TYPE_I32) {
+                if (ggml_is_view(t)) {
+                    continue;
+                }
+                std::vector<int32_t> vals(ggml_nelements(t));
+                for (size_t i = 0; i < vals.size(); ++i) {
+                    vals[i] = (int32_t) ((i * 11 + 5) % 128);
+                }
+                ggml_backend_tensor_set(t, vals.data(), 0, vals.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+};
+
+struct test_ink_moe_reduce_scale_fuse : public test_case {
+    const int64_t n_embd;
+    const int64_t n_expert_used;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_REDUCE_SCALE_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override { return VARS_TO_STR3(n_embd, n_expert_used, n_tokens); }
+
+    test_ink_moe_reduce_scale_fuse(int64_t n_embd = 2304, int64_t n_expert_used = 8, int64_t n_tokens = 3)
+        : n_embd(n_embd), n_expert_used(n_expert_used), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_expert = 128;
+        ggml_tensor * experts  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_expert_used, n_tokens);
+        ggml_tensor * weights  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert_used, n_tokens);
+        ggml_tensor * st       = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert, n_tokens);
+        ggml_tensor * id_full  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_tokens);
+        ggml_tensor * ids      = ggml_view_2d(ctx, id_full, n_expert_used, n_tokens, id_full->nb[1], 0);
+        ggml_tensor * down_s   = ggml_get_rows(ctx, st, ids);
+        ggml_tensor * w_eff    = ggml_mul(ctx, weights, down_s);
+        ggml_tensor * weighted = ggml_mul(ctx, experts, w_eff);
+
+        ggml_tensor * views[8] = { nullptr };
+        for (int64_t i = 0; i < n_expert_used; ++i) {
+            views[i] = ggml_view_2d(ctx, weighted, n_embd, n_tokens, weighted->nb[2], i * weighted->nb[1]);
+        }
+        ggml_tensor * moe_out = views[0];
+        for (int64_t i = 1; i < n_expert_used; ++i) {
+            moe_out = ggml_add(ctx, moe_out, views[i]);
+        }
+        return moe_out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                if (ggml_is_view(t)) {
+                    continue;
+                }
+                std::vector<int32_t> vals(ggml_nelements(t));
+                for (size_t i = 0; i < vals.size(); ++i) {
+                    vals[i] = (int32_t) ((i * 11 + 5) % 128);
+                }
+                ggml_backend_tensor_set(t, vals.data(), 0, vals.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
         }
     }
 };
@@ -12917,10 +13055,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_ink_situ({1152, 8, 2, 1}, 4.0f, 0.0f));
         test_cases.emplace_back(new test_ink_situ({64, 3, 5, 1}, 2.5f, 7.0f));
         test_cases.emplace_back(new test_ink_situ({1152, 8, 2, 1}, 4.0f, 25.0f, true));
-        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(2304, 8, 4, true));
-        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(2304, 8, 4, false));
-        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(131,  4, 4, true));
-        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(64,   2, 3, false));
+        test_cases.emplace_back(new test_ink_get_rows_situ_fuse(1152, 128, 8, 1, 4.0f, 25.0f));
+        test_cases.emplace_back(new test_ink_get_rows_situ_fuse(1152, 128, 8, 3, 4.0f, 25.0f));
+        test_cases.emplace_back(new test_ink_get_rows_situ_fuse(64,   32,  4, 2, 2.5f, 0.0f));
+        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(2304, 8, 4, true,  false));
+        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(2304, 8, 4, false, false));
+        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(2304, 8, 4, true,  true));
+        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(2304, 8, 4, false, true));
+        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(131,  4, 4, true,  true));
+        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(64,   2, 3, false, false));
+        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(2304, 2, 4, true,  true));
+        test_cases.emplace_back(new test_ink_moe_reduce_conv_add(131,  2, 4, false, true));
+        test_cases.emplace_back(new test_ink_moe_reduce_scale_fuse(2304, 2, 1));
+        test_cases.emplace_back(new test_ink_moe_reduce_scale_fuse(2304, 2, 3));
+        test_cases.emplace_back(new test_ink_moe_reduce_scale_fuse(2304, 8, 1));
+        test_cases.emplace_back(new test_ink_moe_reduce_scale_fuse(2304, 8, 3));
+        test_cases.emplace_back(new test_ink_moe_reduce_scale_fuse(131,  4, 2));
         for (float eps : {22.627417f, 8.0f}) {
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, {128, 24, 2, 1}, eps));
             test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, {128, 8, 2, 1}, eps));

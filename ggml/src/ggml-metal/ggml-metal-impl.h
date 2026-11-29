@@ -1023,7 +1023,10 @@ typedef struct{
     int32_t  i10;
     float    alpha;
     float    limit;
-    int32_t  has_s; // situ: src[2] holds a scale per row
+    int32_t  has_s; // situ: 0=none, 1=src[2] per-row scale, 2=inlined GET_ROWS(scale_table, ids)
+    int32_t  nei0;  // situ (has_s == 2): ids->ne[0] (n_expert_used)
+    uint64_t nbi1;  // situ (has_s == 2): ids->nb[1]
+    uint64_t nbs2;  // situ (has_s == 2): scale_table->nb[2]
 } ggml_metal_kargs_glu;
 
 typedef struct {
@@ -1468,8 +1471,10 @@ typedef struct {
 } ggml_metal_kargs_topk_moe;
 
 typedef struct {
-    int32_t ne00; // n_embd
-    int32_t ne02; // n_tokens
+    int32_t  ne00; // n_embd
+    int32_t  ne02; // n_tokens
+    uint64_t nbi1; // topk ids row stride per token (when has_scale)
+    uint64_t nbs2; // scale_table stride per token (when has_scale)
 } ggml_metal_kargs_moe_reduce;
 
 typedef struct {

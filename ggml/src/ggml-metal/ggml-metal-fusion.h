@@ -61,6 +61,9 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_REPEAT_CONCAT_MUL_MAT,    // REPEAT(a) + CONCAT(rep, b, dim=0) + MUL_MAT(W, cat) (broadcast 2-input ctrl_down)
     GGML_METAL_FUSION_DEPTH_MIX_RMS_NORM,       // DEPTH_MIX + RMS_NORM (dual-output depth_mix + rms_norm)
     GGML_METAL_FUSION_DEPTH_MIX_RMS_NORM_MUL,   // DEPTH_MIX + RMS_NORM + MUL (dual-output depth_mix + rms_norm * weight)
+    GGML_METAL_FUSION_GET_ROWS_SITU,            // GET_ROWS(scale, ids) + GLU(SITU)
+    GGML_METAL_FUSION_GET_ROWS_MUL_MOE_REDUCE,          // GET_ROWS(scale, ids) + MUL(weights, scale) + MOE_REDUCE
+    GGML_METAL_FUSION_GET_ROWS_MUL_MOE_REDUCE_CONV_ADD, // GET_ROWS(scale, ids) + MUL(weights, scale) + MOE_REDUCE_CONV_ADD
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

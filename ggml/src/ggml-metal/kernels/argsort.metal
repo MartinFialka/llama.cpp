@@ -7,6 +7,7 @@ constant int  FC_topk_moe_gating    [[function_constant(FC_TOPK_MOE + 3)]];
 constant bool FC_topk_moe_pbias     [[function_constant(FC_TOPK_MOE + 4)]];
 
 constant int  FC_moe_reduce_n_expert_used [[function_constant(FC_MOE_REDUCE + 0)]];
+constant bool FC_moe_reduce_has_scale     [[function_constant(FC_MOE_REDUCE + 1)]];
 
 // bitonic sort implementation following the CUDA kernels as reference
 typedef void (argsort_t)(
@@ -574,6 +575,8 @@ kernel void kernel_moe_reduce_f32(
         device const float * experts,
         device const float * weights,
         device       float * dst,
+        device const float * scale_table,
+        device const char  * ids,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -584,11 +587,21 @@ kernel void kernel_moe_reduce_f32(
     }
 
     const int n_expert_used = FC_moe_reduce_n_expert_used;
+    device const int32_t * ids_row = FC_moe_reduce_has_scale
+            ? (device const int32_t *) (ids + (uint64_t) token * args.nbi1)
+            : nullptr;
+    device const float * st_row = FC_moe_reduce_has_scale
+            ? (device const float *) ((device const char *) scale_table + (uint64_t) token * args.nbs2)
+            : nullptr;
 
     const int64_t base = token * (int64_t) n_expert_used * args.ne00 + col;
     float sum = 0.0f;
     FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
-        sum += experts[base + e * args.ne00] * weights[token * n_expert_used + e];
+        float w = weights[token * n_expert_used + e];
+        if (FC_moe_reduce_has_scale) {
+            w *= st_row[ids_row[e]];
+        }
+        sum += experts[base + e * args.ne00] * w;
     }
     dst[token * args.ne00 + col] = sum;
 }
@@ -603,6 +616,8 @@ kernel void kernel_moe_reduce_conv_add_f32(
         device       char  * state,
         device const float * res,
         device       float * dst,
+        device const float   * scale_table,
+        device const int32_t * ids,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -615,7 +630,11 @@ kernel void kernel_moe_reduce_conv_add_f32(
 
     float sum = 0.0f;
     FOR_UNROLL (int e = 0; e < n_expert_used; ++e) {
-        sum += experts[col + e * args.ne00] * weights[e];
+        float w = weights[e];
+        if (FC_moe_reduce_has_scale) {
+            w *= scale_table[ids[e]];
+        }
+        sum += experts[col + e * args.ne00] * w;
     }
 
     device const float * p  = (device const float *) (past   + (uint64_t) col * args.nbp1);

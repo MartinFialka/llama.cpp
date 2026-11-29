@@ -369,7 +369,8 @@ kernel void kernel_situ_f32(
         device const char * src0,
         device const char * src1,
         device       char * dst,
-        device const float * rows, // per-row scale when args.has_s
+        device const float * rows, // per-row scale when args.has_s == 1, or scale table when args.has_s == 2
+        device const char  * ids,  // int32 topk ids when args.has_s == 2
         uint2 tgpig[[threadgroup_position_in_grid]],
         uint2 tpitg[[thread_position_in_threadgroup]],
         uint2   ntg[[threads_per_threadgroup]],
@@ -378,10 +379,18 @@ kernel void kernel_situ_f32(
     device const float * src1_row = (device const float *) ((device const char *) src1 + tgpig.y*args.nb11) + args.i10;
     device       float * dst_row  = (device       float *) ((device       char *) dst  + tgpig.y*args.nb1);
 
-    const float beta = args.alpha;
-    const float lb   = args.limit;
+    const float beta  = args.alpha;
+    const float lb    = args.limit;
     const bool  has_s = args.has_s != 0;
-    const float rs    = has_s ? rows[tgpig.y] : 1.0f;
+    float rs = 1.0f;
+    if (args.has_s == 1) {
+        rs = rows[tgpig.y];
+    } else if (args.has_s == 2) {
+        const int e  = (int) tgpig.y % args.nei0;
+        const int t  = (int) tgpig.y / args.nei0;
+        const int id = ((device const int32_t *) (ids + (uint64_t) t * args.nbi1))[e];
+        rs = ((device const float *) ((device const char *) rows + (uint64_t) t * args.nbs2))[id];
+    }
 
     for (int i0 = tgpig.x*ntg.x + tpitg.x; i0 < args.ne0; i0 += ntg.x*ntgs.x) {
         const float g = has_s ? src0_row[i0]*rs : src0_row[i0];
