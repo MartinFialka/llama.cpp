@@ -14,7 +14,8 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
-constant bool    FC_flash_attn_ext_vec_has_ibias  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
+constant bool    FC_flash_attn_ext_vec_has_ibias      [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
+constant bool    FC_flash_attn_ext_vec_has_ibias_proj [[function_constant(FC_FLASH_ATTN_EXT_VEC + 8)]];
 template<
     typename q_t,   // query types in shared memory
     typename k_t,   // key types in shared memory
@@ -46,6 +47,7 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * idx,
         device const char * bias_table,
         device const char * bias_indices,
+        device const char * bias_proj,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -184,6 +186,19 @@ kernel void kernel_flash_attn_ext_vec(
             (device const int *) idx + (int64_t)(iq3%args.ne33)*args.ne11 : nullptr;
 
         float slope = 1.0f;
+
+        // inline 16-dim indexed-bias projection vector for this head (loaded once per threadgroup)
+        float4 ib_r0 = 0.0f;
+        float4 ib_r1 = 0.0f;
+        float4 ib_r2 = 0.0f;
+        float4 ib_r3 = 0.0f;
+        if (FC_flash_attn_ext_vec_has_ibias_proj) {
+            device const float4 * pr = (device const float4 *) bias_proj + ((int64_t) iq3*args.ne02 + iq2)*4;
+            ib_r0 = pr[0];
+            ib_r1 = pr[1];
+            ib_r2 = pr[2];
+            ib_r3 = pr[3];
+        }
 
         // ALiBi
         if (FC_flash_attn_ext_vec_has_bias) {
@@ -424,7 +439,12 @@ kernel void kernel_flash_attn_ext_vec(
                                 const int64_t q_flat = (int64_t) iq3*args.ne01 + iq;
                                 const int32_t bin = ((device const int32_t *) bias_indices)[q_flat*args.ne_bi0 + ik];
                                 if (bin >= 0 && bin < args.ne_bt0) {
-                                    mv += ((device const float *) bias_table)[(q_flat*args.ne02 + iq2)*args.ne_bt0 + bin];
+                                    if (FC_flash_attn_ext_vec_has_ibias_proj) {
+                                        device const float4 * pt = (device const float4 *) bias_table + (int64_t) bin*4;
+                                        mv += dot(ib_r0, pt[0]) + dot(ib_r1, pt[1]) + dot(ib_r2, pt[2]) + dot(ib_r3, pt[3]);
+                                    } else {
+                                        mv += ((device const float *) bias_table)[(q_flat*args.ne02 + iq2)*args.ne_bt0 + bin];
+                                    }
                                 }
                             }
                         }

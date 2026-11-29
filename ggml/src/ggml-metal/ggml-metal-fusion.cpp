@@ -1205,6 +1205,74 @@ static bool ggml_metal_fusion_check_mul_mat_q8_0_multi(
     return true;
 }
 
+// MUL_MAT(F32[16, n_bins], F32[16, n_head, 1]) + FLASH_ATTN_EXT(fa_vec, n_q == 1):
+// computes the 16-dim indexed-bias dot product inline in fa_vec, eliding the bias table mat-mul.
+static bool ggml_metal_fusion_check_mul_mat_fa_ibias(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+
+    const ggml_tensor * mm = nodes[0];
+    const ggml_tensor * fa = nodes[1];
+
+    if (mm->op != GGML_OP_MUL_MAT || fa->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+
+    if ((mm->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_metal_fusion_use_count(gf, mm) != 1) {
+        return false;
+    }
+
+    if (!ggml_flash_attn_ext_has_indexed_bias(fa) || fa->src[6] != mm) {
+        return false;
+    }
+
+    if (ggml_get_src_scale(mm, 0) != nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * q = fa->src[0];
+    if (q == nullptr || q->ne[1] != 1 || q->ne[0] % 32 != 0 || q->ne[3] != 1) {
+        return false;
+    }
+
+    const ggml_tensor * rel_table = mm->src[0];
+    const ggml_tensor * r_cur     = mm->src[1];
+    if (rel_table == nullptr || r_cur == nullptr) {
+        return false;
+    }
+
+    if (rel_table->type != GGML_TYPE_F32 || !ggml_is_contiguous(rel_table) ||
+        rel_table->ne[0] != 16 || rel_table->ne[2] != 1 || rel_table->ne[3] != 1) {
+        return false;
+    }
+
+    if (r_cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(r_cur) ||
+        r_cur->ne[0] != 16 || r_cur->ne[1] != q->ne[2] || r_cur->ne[2] != 1 || r_cur->ne[3] != 1) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    if (rel_table->data == nullptr || r_cur->data == nullptr || fa->data == nullptr) {
+        return false;
+    }
+
+    if (ggml_metal_fusion_overlap(fa, rel_table) || ggml_metal_fusion_overlap(fa, r_cur)) {
+        return false;
+    }
+
+    return true;
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -1282,6 +1350,7 @@ static const std::vector<ggml_op> ops_mul_mat_2       = { GGML_OP_MUL_MAT, GGML_
 static const std::vector<ggml_op> ops_mul_mat_3       = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
 static const std::vector<ggml_op> ops_mul_mat_4       = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
 static const std::vector<ggml_op> ops_mul_mat_5       = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+static const std::vector<ggml_op> ops_mul_mat_fa      = { GGML_OP_MUL_MAT, GGML_OP_FLASH_ATTN_EXT };
 static const std::vector<ggml_op> ops_sigmoid_mul     = { GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_mul_l2_norm     = { GGML_OP_MUL, GGML_OP_L2_NORM };
 static const std::vector<ggml_op> ops_mul_l2_norm_mul = { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_MUL };
@@ -1350,6 +1419,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI, ops_mul_mat_3, {0, 1},       true, ggml_metal_fusion_check_mul_mat_q8_0_multi },
     { GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI, ops_mul_mat_4, {0, 1, 2},    true, ggml_metal_fusion_check_mul_mat_q8_0_multi },
     { GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI, ops_mul_mat_5, {0, 1, 2, 3}, true, ggml_metal_fusion_check_mul_mat_q8_0_multi },
+    { GGML_METAL_FUSION_MUL_MAT_FA_IBIAS,   ops_mul_mat_fa, {},          true, ggml_metal_fusion_check_mul_mat_fa_ibias },
 };
 
 // ---- alloc deps -----------------------------------------------------------
