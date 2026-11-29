@@ -2146,7 +2146,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         int32_t ns10,
         int32_t ns20,
         bool    has_ibias,
-        bool    has_ibias_proj) {
+        bool    has_ibias_proj,
+        bool    has_gate) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     char base[256];
@@ -2169,7 +2170,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
             dv,
             qne_suffix);
 
-    snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d_ibias=%d_ibproj=%d",
+    snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d_ibias=%d_ibproj=%d_gate=%d",
             base,
             has_mask,
             has_sinks,
@@ -2182,7 +2183,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
             ns20,
             nsg, nwg,
             has_ibias,
-            has_ibias_proj);
+            has_ibias_proj,
+            has_gate);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2197,6 +2199,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         ggml_metal_cv_set_bool(cv, has_rows,   FC_FLASH_ATTN_EXT_VEC + 6);
         ggml_metal_cv_set_bool(cv, has_ibias,      FC_FLASH_ATTN_EXT_VEC + 7);
         ggml_metal_cv_set_bool(cv, has_ibias_proj, FC_FLASH_ATTN_EXT_VEC + 8);
+        ggml_metal_cv_set_bool(cv, has_gate,       FC_FLASH_ATTN_EXT_VEC + 9);
 
         ggml_metal_cv_set_int32(cv, ns10, FC_FLASH_ATTN_EXT_VEC + 20);
         ggml_metal_cv_set_int32(cv, ns20, FC_FLASH_ATTN_EXT_VEC + 21);
@@ -2215,21 +2218,23 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         ggml_metal_library_t lib,
         const ggml_tensor * op,
         int32_t dv,
-        int32_t nwg) {
+        int32_t nwg,
+        bool    has_gate) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     char base[256];
     char name[256];
 
     snprintf(base, 256, "kernel_flash_attn_ext_vec_reduce");
-    snprintf(name, 256, "%s_dv=%d_nwg=%d", base, dv, nwg);
+    snprintf(name, 256, "%s_dv=%d_nwg=%d_gate=%d", base, dv, nwg, has_gate);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_int32(cv, dv,  FC_FLASH_ATTN_EXT_VEC_REDUCE + 0);
-        ggml_metal_cv_set_int32(cv, nwg, FC_FLASH_ATTN_EXT_VEC_REDUCE + 1);
+        ggml_metal_cv_set_int32(cv, dv,       FC_FLASH_ATTN_EXT_VEC_REDUCE + 0);
+        ggml_metal_cv_set_int32(cv, nwg,      FC_FLASH_ATTN_EXT_VEC_REDUCE + 1);
+        ggml_metal_cv_set_bool (cv, has_gate, FC_FLASH_ATTN_EXT_VEC_REDUCE + 2);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

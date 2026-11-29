@@ -10656,6 +10656,105 @@ struct test_fa_ibias_proj_fuse : public test_case {
     }
 };
 
+// FLASH_ATTN_EXT(fa_vec) (+ optional ibias_proj) + UNARY(SIGMOID) + MUL epilogue fusion
+struct test_fa_vec_gate_fuse : public test_case {
+    const ggml_type type_kv;
+    const int64_t   hs;
+    const int64_t   nh;
+    const int64_t   gqa;
+    const int64_t   nq;
+    const int64_t   kv;
+    const bool      with_ibias_proj;
+    const bool      sinks;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FA_VEC_GATE_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    std::string vars() override {
+        return VARS_TO_STR8(type_kv, hs, nh, gqa, nq, kv, with_ibias_proj, sinks);
+    }
+
+    test_fa_vec_gate_fuse(ggml_type type_kv = GGML_TYPE_F16, int64_t hs = 128, int64_t nh = 8, int64_t gqa = 3,
+                          int64_t nq = 1, int64_t kv = 256, bool with_ibias_proj = true, bool sinks = true)
+        : type_kv(type_kv), hs(hs), nh(nh), gqa(gqa), nq(nq), kv(kv), with_ibias_proj(with_ibias_proj), sinks(sinks) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_head = nh * gqa;
+        const int64_t n_bins = 1025;
+
+        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nq, n_head, 1);
+        ggml_tensor * k    = ggml_new_tensor_4d(ctx, type_kv, hs, kv, nh, 1);
+        ggml_tensor * v    = ggml_new_tensor_4d(ctx, type_kv, hs, kv, nh, 1);
+        ggml_tensor * m    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nq, 1, 1);
+        ggml_tensor * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hs * n_head, nq);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_set_name(m, "m");
+        ggml_set_name(gate, "gate");
+
+        ggml_tensor * table   = nullptr;
+        ggml_tensor * indices = nullptr;
+        if (with_ibias_proj) {
+            GGML_ASSERT(nq == 1);
+            ggml_tensor * rel_table = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, n_bins);
+            ggml_tensor * r_cur     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 16, n_head, 1);
+            indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, 1);
+            ggml_set_name(rel_table, "rel_table");
+            ggml_set_name(r_cur, "r_cur");
+            ggml_set_name(indices, "indices");
+            table = ggml_mul_mat(ctx, rel_table, r_cur);
+            ggml_set_name(table, "table");
+        }
+
+        ggml_tensor * fa = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf((float) hs), 0.0f, 0.0f);
+        if (sinks) {
+            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_head);
+            ggml_set_name(s, "s");
+            ggml_flash_attn_ext_add_sinks(fa, s);
+        }
+        if (with_ibias_proj) {
+            ggml_flash_attn_ext_add_indexed_bias(fa, table, indices);
+        }
+        ggml_prec_set_acc(fa, GGML_PREC_F32);
+        ggml_set_name(fa, "fa");
+
+        ggml_tensor * cur = ggml_reshape_2d(ctx, fa, hs * n_head, nq);
+        ggml_tensor * out = ggml_mul(ctx, cur, ggml_sigmoid(ctx, gate));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0xFA6A + (uint32_t) kv + (uint32_t) nq);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> f16(ggml_nelements(t));
+                for (int64_t j = 0; j < nq; ++j) {
+                    for (int64_t i = 0; i < kv; ++i) {
+                        f16[j*kv + i] = ggml_fp32_to_fp16(i < kv - 7 ? 0.0f : -INFINITY);
+                    }
+                }
+                ggml_backend_tensor_set(t, f16.data(), 0, f16.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "indices") == 0) {
+                std::uniform_int_distribution<int32_t> dis(0, 1024);
+                std::vector<int32_t> idx(ggml_nelements(t));
+                for (auto & x : idx) {
+                    x = dis(gen);
+                }
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+};
+
 // GGML_OP_ACC
 struct test_acc : public test_case {
     const ggml_type type;
@@ -12815,6 +12914,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_fa_ibias_proj_fuse(GGML_TYPE_F16,  128, 8, 3, 256, 1025, true));
         test_cases.emplace_back(new test_fa_ibias_proj_fuse(GGML_TYPE_F16,  128, 8, 3, 1024, 1025, false));
         test_cases.emplace_back(new test_fa_ibias_proj_fuse(GGML_TYPE_Q8_0, 128, 8, 3, 256, 1025, true));
+        test_cases.emplace_back(new test_fa_vec_gate_fuse(GGML_TYPE_F16,  128, 8, 3, 1, 256,  false, true));
+        test_cases.emplace_back(new test_fa_vec_gate_fuse(GGML_TYPE_F16,  128, 8, 3, 2, 256,  false, false));
+        test_cases.emplace_back(new test_fa_vec_gate_fuse(GGML_TYPE_F16,  128, 8, 3, 1, 2048, false, true));
+        test_cases.emplace_back(new test_fa_vec_gate_fuse(GGML_TYPE_F16,  128, 8, 3, 1, 256,  true,  true));
+        test_cases.emplace_back(new test_fa_vec_gate_fuse(GGML_TYPE_F16,  128, 8, 3, 1, 2048, true,  true));
+        test_cases.emplace_back(new test_fa_vec_gate_fuse(GGML_TYPE_Q8_0, 128, 8, 3, 1, 256,  true,  true));
         return test_cases;
     }
     std::default_random_engine rng(0);

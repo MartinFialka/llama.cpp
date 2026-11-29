@@ -16,6 +16,7 @@ constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_A
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
 constant bool    FC_flash_attn_ext_vec_has_ibias      [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 constant bool    FC_flash_attn_ext_vec_has_ibias_proj [[function_constant(FC_FLASH_ATTN_EXT_VEC + 8)]];
+constant bool    FC_flash_attn_ext_vec_has_gate       [[function_constant(FC_FLASH_ATTN_EXT_VEC + 9)]];
 template<
     typename q_t,   // query types in shared memory
     typename k_t,   // key types in shared memory
@@ -48,6 +49,7 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * bias_table,
         device const char * bias_indices,
         device const char * bias_proj,
+        device const char * gate,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -694,7 +696,12 @@ kernel void kernel_flash_attn_ext_vec(
 
             // interleave the workgroup data
             for (short i = tiisg; i < DV4; i += NW) {
-                dst4[rid*DV4*NWG + NWG*i + iwg] = (float4) so4[qq*DV4 + i]*Sval;
+                float4 val = (float4) so4[qq*DV4 + i]*Sval;
+                if (NWG == 1 && FC_flash_attn_ext_vec_has_gate) {
+                    const float4 g = ((device const float4 *) gate)[rid*DV4 + i];
+                    val *= 1.0f / (1.0f + exp(-g));
+                }
+                dst4[rid*DV4*NWG + NWG*i + iwg] = val;
             }
 
             // store S and M

@@ -3124,7 +3124,7 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, int idx, const ggml_tensor * ibias_mm);
+static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, int idx, const ggml_tensor * ibias_mm, const ggml_tensor * gate_tensor, const ggml_tensor * gate_mul);
 
 static int ggml_metal_op_ctrl_fg_loop_gate(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * mm = ctx->node(idx);
@@ -3177,9 +3177,15 @@ static int ggml_metal_op_ctrl_fg_loop_gate(ggml_metal_op_t ctx, int idx) {
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
+    const int n_fuse_fa_gate = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_FA_IBIAS_SIGMOID_MUL);
+    if (n_fuse_fa_gate == 4) {
+        ggml_metal_op_flash_attn_ext_impl(ctx, idx + 1, op, ctx->node(idx + 2)->src[0], ctx->node(idx + 3));
+        return 4;
+    }
+
     const int n_fuse_fa = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_FA_IBIAS);
     if (n_fuse_fa == 2) {
-        ggml_metal_op_flash_attn_ext_impl(ctx, idx + 1, op);
+        ggml_metal_op_flash_attn_ext_impl(ctx, idx + 1, op, nullptr, nullptr);
         return 2;
     }
 
@@ -4065,7 +4071,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
     return k_size + v_size;
 }
 
-static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, int idx, const ggml_tensor * ibias_mm) {
+static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, int idx, const ggml_tensor * ibias_mm, const ggml_tensor * gate_tensor, const ggml_tensor * gate_mul) {
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;
@@ -4152,6 +4158,9 @@ static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, int idx, const
 
     GGML_ASSERT(ne01 < 65536);
 
+    const bool has_gate = gate_tensor != nullptr;
+    GGML_ASSERT(!has_gate || (gate_mul != nullptr && ggml_metal_op_flash_attn_ext_use_vec(op)));
+
     ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
     ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
     ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(op->src[2]);
@@ -4160,8 +4169,10 @@ static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, int idx, const
     ggml_metal_buffer_id bid_bt   = has_ibias      ? ggml_metal_get_buffer_id(bias_table)   : bid_src0;
     ggml_metal_buffer_id bid_bi   = has_ibias      ? ggml_metal_get_buffer_id(bias_indices) : bid_src0;
     ggml_metal_buffer_id bid_bp   = has_ibias_proj ? ggml_metal_get_buffer_id(bias_proj)    : bid_src0;
+    ggml_metal_buffer_id bid_gate = has_gate       ? ggml_metal_get_buffer_id(gate_tensor)  : bid_src0;
 
     ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
+    ggml_metal_buffer_id bid_out = has_gate ? ggml_metal_get_buffer_id(gate_mul) : bid_dst;
 
     ggml_metal_buffer_id bid_pad = bid_dst;
     bid_pad.offs += ggml_nbytes(op);
@@ -4831,7 +4842,7 @@ static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, int idx, const
             /*.ne_bi0        =*/ ne_bi0,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, use_kv_f16, ns10, ns20, has_ibias, has_ibias_proj);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, use_kv_f16, ns10, ns20, has_ibias, has_ibias_proj, has_gate);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 
@@ -4846,15 +4857,16 @@ static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, int idx, const
         ggml_metal_encoder_set_buffer  (enc, bid_bt,    9);
         ggml_metal_encoder_set_buffer  (enc, bid_bi,   10);
         ggml_metal_encoder_set_buffer  (enc, bid_bp,   11);
+        ggml_metal_encoder_set_buffer  (enc, bid_gate, 12);
 
         const size_t smem = fa_vec_smem(nsg, nqptg);
 
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
 
         if (nwg == 1) {
-            // using 1 workgroup -> write the result directly into dst
+            // using 1 workgroup -> write the result directly into dst (or fused gate_mul dst)
             ggml_metal_encoder_set_buffer(enc, bid_pad, 6);
-            ggml_metal_encoder_set_buffer(enc, bid_dst, 7);
+            ggml_metal_encoder_set_buffer(enc, bid_out, 7);
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
@@ -4884,12 +4896,13 @@ static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, int idx, const
                     nrows,
                 };
 
-                auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(lib, op, ne20, nwg);
+                auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(lib, op, ne20, nwg, has_gate);
 
                 ggml_metal_encoder_set_pipeline(enc, pipeline0);
                 ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
-                ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
-                ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
+                ggml_metal_encoder_set_buffer  (enc, bid_tmp,  1);
+                ggml_metal_encoder_set_buffer  (enc, bid_out,  2);
+                ggml_metal_encoder_set_buffer  (enc, bid_gate, 3);
 
                 ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, 32*nwg, 1, 1);
             }
@@ -4900,7 +4913,12 @@ static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, int idx, const
 }
 
 int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
-    return ggml_metal_op_flash_attn_ext_impl(ctx, idx, nullptr);
+    const int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_FA_SIGMOID_MUL);
+    if (n_fuse == 3) {
+        ggml_metal_op_flash_attn_ext_impl(ctx, idx, nullptr, ctx->node(idx + 1)->src[0], ctx->node(idx + 2));
+        return 3;
+    }
+    return ggml_metal_op_flash_attn_ext_impl(ctx, idx, nullptr, nullptr, nullptr);
 }
 
 static int ggml_metal_op_mul_l2_norm(ggml_metal_op_t ctx, int idx, int n_fuse) {

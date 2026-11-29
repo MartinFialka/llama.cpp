@@ -1454,8 +1454,9 @@ static bool ggml_metal_fusion_check_mul_mat_q8_0_multi(
     return true;
 }
 
-// MUL_MAT(F32[16, n_bins], F32[16, n_head, 1]) + FLASH_ATTN_EXT(fa_vec, n_q == 1):
-// computes the 16-dim indexed-bias dot product inline in fa_vec, eliding the bias table mat-mul.
+// MUL_MAT(F32[16, n_bins], F32[16, n_head, 1]) + FLASH_ATTN_EXT(fa_vec, n_q == 1),
+// optionally followed by UNARY(SIGMOID) + MUL (or FLASH_ATTN_EXT(fa_vec) + UNARY(SIGMOID) + MUL):
+// computes inline 16-dim indexed-bias projection and/or gated attention output epilogue in fa_vec.
 static bool ggml_metal_fusion_check_mul_mat_fa_ibias(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -1463,60 +1464,149 @@ static bool ggml_metal_fusion_check_mul_mat_fa_ibias(
         const int                     * node_idxs,
               int                       idx,
               ggml_metal_fusion_mode    mode) {
-    GGML_UNUSED(fusion);
     GGML_UNUSED(node_idxs);
     GGML_UNUSED(idx);
 
-    const ggml_tensor * mm = nodes[0];
-    const ggml_tensor * fa = nodes[1];
+    const bool has_ibias_mm = fusion->id == GGML_METAL_FUSION_MUL_MAT_FA_IBIAS ||
+                              fusion->id == GGML_METAL_FUSION_MUL_MAT_FA_IBIAS_SIGMOID_MUL;
+    const bool has_gate     = fusion->id == GGML_METAL_FUSION_FA_SIGMOID_MUL ||
+                              fusion->id == GGML_METAL_FUSION_MUL_MAT_FA_IBIAS_SIGMOID_MUL;
 
-    if (mm->op != GGML_OP_MUL_MAT || fa->op != GGML_OP_FLASH_ATTN_EXT) {
-        return false;
-    }
+    const ggml_tensor * mm = has_ibias_mm ? nodes[0] : nullptr;
+    const ggml_tensor * fa = nodes[has_ibias_mm ? 1 : 0];
 
-    if ((mm->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_metal_fusion_use_count(gf, mm) != 1) {
-        return false;
-    }
-
-    if (!ggml_flash_attn_ext_has_indexed_bias(fa) || fa->src[6] != mm) {
-        return false;
-    }
-
-    if (ggml_get_src_scale(mm, 0) != nullptr) {
+    if (fa->op != GGML_OP_FLASH_ATTN_EXT) {
         return false;
     }
 
     const ggml_tensor * q = fa->src[0];
-    if (q == nullptr || q->ne[1] != 1 || q->ne[0] % 32 != 0 || q->ne[3] != 1) {
+    const ggml_tensor * v = fa->src[2];
+    if (q == nullptr || v == nullptr || q->ne[0] % 32 != 0 || v->ne[0] % 32 != 0) {
         return false;
     }
 
-    const ggml_tensor * rel_table = mm->src[0];
-    const ggml_tensor * r_cur     = mm->src[1];
-    if (rel_table == nullptr || r_cur == nullptr) {
-        return false;
+    const ggml_tensor * rel_table = nullptr;
+    const ggml_tensor * r_cur     = nullptr;
+
+    if (has_ibias_mm) {
+        if (mm->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+
+        if ((mm->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_metal_fusion_use_count(gf, mm) != 1) {
+            return false;
+        }
+
+        if (!ggml_flash_attn_ext_has_indexed_bias(fa) || fa->src[6] != mm) {
+            return false;
+        }
+
+        if (ggml_get_src_scale(mm, 0) != nullptr) {
+            return false;
+        }
+
+        if (q->ne[1] != 1 || q->ne[3] != 1) {
+            return false;
+        }
+
+        rel_table = mm->src[0];
+        r_cur     = mm->src[1];
+        if (rel_table == nullptr || r_cur == nullptr) {
+            return false;
+        }
+
+        if (rel_table->type != GGML_TYPE_F32 || !ggml_is_contiguous(rel_table) ||
+            rel_table->ne[0] != 16 || rel_table->ne[2] != 1 || rel_table->ne[3] != 1) {
+            return false;
+        }
+
+        if (r_cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(r_cur) ||
+            r_cur->ne[0] != 16 || r_cur->ne[1] != q->ne[2] || r_cur->ne[2] != 1 || r_cur->ne[3] != 1) {
+            return false;
+        }
     }
 
-    if (rel_table->type != GGML_TYPE_F32 || !ggml_is_contiguous(rel_table) ||
-        rel_table->ne[0] != 16 || rel_table->ne[2] != 1 || rel_table->ne[3] != 1) {
-        return false;
-    }
+    const ggml_tensor * gate = nullptr;
+    const ggml_tensor * dst  = fa;
 
-    if (r_cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(r_cur) ||
-        r_cur->ne[0] != 16 || r_cur->ne[1] != q->ne[2] || r_cur->ne[2] != 1 || r_cur->ne[3] != 1) {
-        return false;
+    if (has_gate) {
+        // must take the fa_vec path (matches ggml_metal_op_flash_attn_ext_use_vec)
+        if (q->ne[1] >= 20 || fa->type != GGML_TYPE_F32 || !ggml_is_contiguous(fa)) {
+            return false;
+        }
+
+        const ggml_tensor * un  = nodes[has_ibias_mm ? 2 : 1];
+        const ggml_tensor * mul = nodes[has_ibias_mm ? 3 : 2];
+
+        if (un->op != GGML_OP_UNARY || mul->op != GGML_OP_MUL || ggml_get_unary_op(un) != GGML_UNARY_OP_SIGMOID) {
+            return false;
+        }
+
+        if ((fa->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_metal_fusion_use_count(gf, fa) != 1 ||
+            (un->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_metal_fusion_use_count(gf, un) != 1) {
+            return false;
+        }
+
+        if (mul->src[0] == un && mul->src[1] == un) {
+            return false;
+        }
+
+        const ggml_tensor * other = (mul->src[0] == un) ? mul->src[1] : mul->src[0];
+        gate = un->src[0];
+        if (other == nullptr || gate == nullptr) {
+            return false;
+        }
+
+        // verify other is fa or a zero-offset contiguous sole-use view/reshape chain of fa
+        const ggml_tensor * cur = other;
+        while (cur && cur != fa) {
+            if ((cur->op != GGML_OP_VIEW && cur->op != GGML_OP_RESHAPE) ||
+                cur->view_offs != 0 || !ggml_is_contiguous(cur) ||
+                ggml_nelements(cur) != ggml_nelements(fa) ||
+                (cur->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                ggml_metal_fusion_use_count(gf, cur) != 1) {
+                return false;
+            }
+            cur = cur->view_src;
+        }
+        if (cur != fa) {
+            return false;
+        }
+
+        if (gate->type != GGML_TYPE_F32 || un->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(gate) || !ggml_is_contiguous(mul)) {
+            return false;
+        }
+
+        if (!ggml_are_same_shape(other, un) || !ggml_are_same_shape(gate, un) || !ggml_are_same_shape(mul, un) ||
+            ggml_nelements(gate) != ggml_nelements(fa)) {
+            return false;
+        }
+
+        dst = mul;
     }
 
     if (mode == GGML_METAL_FUSION_STRUCTURAL) {
         return true;
     }
 
-    if (rel_table->data == nullptr || r_cur->data == nullptr || fa->data == nullptr) {
+    if (dst->data == nullptr || fa->data == nullptr) {
         return false;
     }
 
-    if (ggml_metal_fusion_overlap(fa, rel_table) || ggml_metal_fusion_overlap(fa, r_cur)) {
-        return false;
+    if (has_ibias_mm) {
+        if (rel_table->data == nullptr || r_cur->data == nullptr) {
+            return false;
+        }
+        if (ggml_metal_fusion_overlap(dst, rel_table) || ggml_metal_fusion_overlap(dst, r_cur)) {
+            return false;
+        }
+    }
+
+    if (has_gate) {
+        if (gate->data == nullptr || ggml_metal_fusion_overlap(dst, gate)) {
+            return false;
+        }
     }
 
     return true;
@@ -1870,6 +1960,8 @@ static const std::vector<ggml_op> ops_mul_mat_3             = { GGML_OP_MUL_MAT,
 static const std::vector<ggml_op> ops_mul_mat_4             = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
 static const std::vector<ggml_op> ops_mul_mat_5             = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
 static const std::vector<ggml_op> ops_mul_mat_fa            = { GGML_OP_MUL_MAT, GGML_OP_FLASH_ATTN_EXT };
+static const std::vector<ggml_op> ops_fa_sigmoid_mul        = { GGML_OP_FLASH_ATTN_EXT, GGML_OP_UNARY, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_mul_mat_fa_sigmoid_mul = { GGML_OP_MUL_MAT, GGML_OP_FLASH_ATTN_EXT, GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_mul_mat_loop_gate     = { GGML_OP_MUL_MAT, GGML_OP_LOOP_GATE };
 static const std::vector<ggml_op> ops_concat_mul_mat        = { GGML_OP_CONCAT, GGML_OP_MUL_MAT };
 static const std::vector<ggml_op> ops_repeat_concat_mul_mat = { GGML_OP_REPEAT, GGML_OP_CONCAT, GGML_OP_MUL_MAT };
@@ -1957,7 +2049,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI,    ops_mul_mat_3,             {0, 1},       true,  ggml_metal_fusion_check_mul_mat_q8_0_multi },
     { GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI,    ops_mul_mat_4,             {0, 1, 2},    true,  ggml_metal_fusion_check_mul_mat_q8_0_multi },
     { GGML_METAL_FUSION_MUL_MAT_Q8_0_MULTI,    ops_mul_mat_5,             {0, 1, 2, 3}, true,  ggml_metal_fusion_check_mul_mat_q8_0_multi },
-    { GGML_METAL_FUSION_MUL_MAT_FA_IBIAS,      ops_mul_mat_fa,            {},           true,  ggml_metal_fusion_check_mul_mat_fa_ibias },
+    { GGML_METAL_FUSION_MUL_MAT_FA_IBIAS,             ops_mul_mat_fa,             {},           true,  ggml_metal_fusion_check_mul_mat_fa_ibias },
+    { GGML_METAL_FUSION_FA_SIGMOID_MUL,               ops_fa_sigmoid_mul,         {},           true,  ggml_metal_fusion_check_mul_mat_fa_ibias },
+    { GGML_METAL_FUSION_MUL_MAT_FA_IBIAS_SIGMOID_MUL, ops_mul_mat_fa_sigmoid_mul, {},           true,  ggml_metal_fusion_check_mul_mat_fa_ibias },
     { GGML_METAL_FUSION_MUL_MAT_LOOP_GATE,     ops_mul_mat_loop_gate,     {},           true,  ggml_metal_fusion_check_mul_mat_loop_gate },
     { GGML_METAL_FUSION_CONCAT_MUL_MAT,        ops_concat_mul_mat,        {},           true,  ggml_metal_fusion_check_concat_mul_mat },
     { GGML_METAL_FUSION_REPEAT_CONCAT_MUL_MAT, ops_repeat_concat_mul_mat, {},           true,  ggml_metal_fusion_check_concat_mul_mat },
