@@ -200,35 +200,82 @@ static bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
 }
 
 static ggml_mem_range ggml_mem_range_from_tensor(const ggml_tensor * tensor, ggml_mem_range_type pt) {
-    // always use the base tensor
-    tensor = tensor->view_src ? tensor->view_src : tensor;
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
 
-    GGML_ASSERT(!tensor->view_src);
+    GGML_ASSERT(!base->view_src);
 
-    ggml_mem_range mr;
+    uint64_t pb;
+    uint64_t base_p0;
+    uint64_t base_size;
 
-    if (tensor->buffer) {
+    if (base->buffer) {
         // when the tensor is allocated, use the actual memory address range in the buffer
         //
         // take the actual allocated size with ggml_backend_buft_get_alloc_size()
         // this can be larger than the tensor size if the buffer type allocates extra memory
         // ref: https://github.com/ggml-org/llama.cpp/pull/15966
-        mr = {
-            /*.pb =*/ (uint64_t) tensor->buffer,
-            /*.p0 =*/ (uint64_t) tensor->data,
-            /*.p1 =*/ (uint64_t) tensor->data + ggml_backend_buft_get_alloc_size(tensor->buffer->buft, tensor),
-            /*.pt =*/ pt,
-        };
+        pb        = (uint64_t) base->buffer;
+        base_p0   = (uint64_t) base->data;
+        base_size = ggml_backend_buft_get_alloc_size(base->buffer->buft, base);
     } else {
         // otherwise, the pointer address is used as an unique id of the memory ranges
         //   that the tensor will be using when it is allocated
-        mr = {
-            /*.pb =*/ (uint64_t) tensor,
-            /*.p0 =*/ 0,    //
-            /*.p1 =*/ 1024, // [0, 1024) is a dummy range, not used
-            /*.pt =*/ pt,
-        };
+        const size_t nbytes = ggml_nbytes(base);
+
+        pb        = (uint64_t) base;
+        base_p0   = 0;
+        base_size = nbytes > 0 ? nbytes : 1024;
+    }
+
+    ggml_mem_range mr = {
+        /*.pb =*/ pb,
+        /*.p0 =*/ base_p0,
+        /*.p1 =*/ base_p0 + base_size,
+        /*.pt =*/ pt,
     };
+
+    if (tensor->view_src) {
+        const size_t blck_size = ggml_blck_size(tensor->type);
+        const size_t type_size = ggml_type_size(tensor->type);
+
+        bool valid = blck_size > 0 && type_size > 0 && type_size <= base_size && tensor->view_offs < base_size;
+        if (blck_size > 1 && tensor->nb[0] != type_size) {
+            valid = false;
+        }
+        uint64_t span = type_size;
+
+        for (int i = 0; i < GGML_MAX_DIMS && valid; ++i) {
+            if (tensor->ne[i] <= 0) {
+                valid = false;
+                break;
+            }
+
+            const uint64_t count = i == 0 ? ((uint64_t) tensor->ne[0] + blck_size - 1)/blck_size : (uint64_t) tensor->ne[i];
+            const uint64_t nb    = tensor->nb[i];
+
+            if (count > 1 && nb > 0) {
+                // fall back to full base tensor on negative/unusual strides
+                if (nb > base_size) {
+                    valid = false;
+                    break;
+                }
+
+                if (span >= base_size || (count - 1) > (base_size - span)/nb) {
+                    span = base_size;
+                } else {
+                    span += (count - 1)*nb;
+                }
+            }
+        }
+
+        if (valid) {
+            const uint64_t p0 = base_p0 + tensor->view_offs;
+            const uint64_t p1 = span >= base_size - tensor->view_offs ? base_p0 + base_size : p0 + span;
+
+            mr.p0 = p0;
+            mr.p1 = p1;
+        }
+    }
 
     return mr;
 }
@@ -289,7 +336,7 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
             continue;
         }
 
-        if (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0) {
+        if (mr.p0 < cmp.p1 && mr.p1 > cmp.p0) {
             if (mrs->debug > 2) {
                 GGML_LOG_DEBUG("%s: the %s range buf=%lld, [%lld, %lld) overlaps with a previous %s range buf=%lld, [%lld, %lld)\n",
                         __func__,
@@ -473,6 +520,10 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             case GGML_OP_CPY:
             case GGML_OP_CONT:
             case GGML_OP_REPEAT:
+            case GGML_OP_CONCAT:
+            case GGML_OP_DEPTH_MIX:
+            case GGML_OP_LOOP_GATE:
+            case GGML_OP_FLASH_ATTN_EXT:
                 return true;
             default:
                 return ggml_op_is_empty(op);
