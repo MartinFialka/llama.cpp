@@ -527,61 +527,60 @@ void kernel_mul_mv_q8_0_f32_impl(
 
     const int nb = args.ne00/QK8_0;
 
-    const int r0 = tgpig.x*NR0;
+    const int r0 = tgpig.x;
     const int r1 = tgpig.y;
     const int im = tgpig.z;
+
+    const int first_row = (r0 * NSG + sgitg) * NR0;
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
-  //const uint64_t offset0 = r0*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
     const uint64_t offset1 = r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
 
-  //device const block_q8_0 * x = (device const block_q8_0 *) (src0 + offset0);
-    device const float      * y = (device const float      *) (src1 + offset1);
+    device const float * y = (device const float *) (src1 + offset1);
 
     // pointers to src0 rows
     device const block_q8_0 * ax[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+        const int r = min(first_row + row, args.ne01 - 1);
+        const uint64_t offset0 = r*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
 
-        ax[row] = (device const block_q8_0 *) ((device char *) src0 + offset0);
+        ax[row] = (device const block_q8_0 *) (src0 + offset0);
     }
 
     float sumf[NR0] = { 0.f };
 
-    const short ix = tiisg/(NW/NQ);
-    const short il = tiisg%(NW/NQ);
+    const short ix = tiisg/(NW/NQ); // 0...7
+    const short il = tiisg%(NW/NQ); // 0...3
 
-    const int ib0 = sgitg*NQ + ix;
+    device const float * yb = y + ix*QK8_0 + il*NQ;
 
-    float yl[NQ];
+    // each thread in a SIMD group deals with NQ = 8 quants (2x packed_char4) at a time
+    for (int ib = ix; ib < nb; ib += NW/4) {
+        device const float4 * y4 = (device const float4 *) yb;
+        const float4 yl0 = y4[0];
+        const float4 yl1 = y4[1];
 
-    device const float * yb = y + ib0*QK8_0 + il*NQ;
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            device const block_q8_0 & xb = ax[row][ib];
+            device const packed_char4 * qs = (device const packed_char4 *) (xb.qs + il*NQ);
 
-    // each thread in a SIMD group deals with NQ quants at a time
-    for (int ib = ib0; ib < nb; ib += NSG*NQ) {
-        for (short i = 0; i < NQ; ++i) {
-            yl[i] = yb[i];
+            const float4 acc = fma(float4(qs[1]), yl1, float4(qs[0]) * yl0);
+            sumf[row] += float(xb.d) * ((acc[0] + acc[1]) + (acc[2] + acc[3]));
         }
 
-        for (short row = 0; row < NR0; row++) {
-            device const int8_t * qs = ax[row][ib].qs + il*NQ;
-
-            float sumq = 0.f;
-            FOR_UNROLL (short i = 0; i < NQ; ++i) {
-                sumq += qs[i] * yl[i];
-            }
-
-            sumf[row] += sumq*ax[row][ib].d;
-        }
-
-        yb += NSG*NQ*QK8_0;
+        yb += (NW/4)*QK8_0;
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
-    helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const float tot = simd_sum(sumf[row]);
+        if (tiisg == 0 && first_row + row < args.ne01) {
+            dst_f32[first_row + row] = tot;
+        }
+    }
 }
 
 [[host_name("kernel_mul_mv_q8_0_f32")]]
