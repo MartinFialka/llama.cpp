@@ -14,6 +14,7 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_has_ibias  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 template<
     typename q_t,   // query types in shared memory
     typename k_t,   // key types in shared memory
@@ -43,6 +44,8 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * pad,
         device       char * dst,
         device const char * idx,
+        device const char * bias_table,
+        device const char * bias_indices,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -400,7 +403,8 @@ kernel void kernel_flash_attn_ext_vec(
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                     if (FC_flash_attn_ext_vec_has_mask &&
                        !FC_flash_attn_ext_vec_has_scap &&
-                       !FC_flash_attn_ext_vec_has_bias) {
+                       !FC_flash_attn_ext_vec_has_bias &&
+                       !FC_flash_attn_ext_vec_has_ibias) {
                         ss[qq*C + NE*tx + ty] = fma(mqk[qq][tx], args.scale, (qk_t) sm[qq*C + NE*tx + ty]);
                     } else {
                         mqk[qq][tx] *= args.scale;
@@ -409,10 +413,26 @@ kernel void kernel_flash_attn_ext_vec(
                             mqk[qq][tx] = args.logit_softcap*precise::tanh(mqk[qq][tx]);
                         }
 
+                        qk_t mv = (qk_t) sm[qq*C + NE*tx + ty];
+
+                        if (FC_flash_attn_ext_vec_has_ibias) {
+                            const int32_t iq = iq1*Q + qq;
+                            const int32_t ik = FC_flash_attn_ext_vec_has_sparse
+                                ? spidx[NE*tx + ty]
+                                : ic0*C + NE*tx + ty;
+                            if (iq < args.ne01 && ik >= 0 && ik < args.ne_bi0) {
+                                const int64_t q_flat = (int64_t) iq3*args.ne01 + iq;
+                                const int32_t bin = ((device const int32_t *) bias_indices)[q_flat*args.ne_bi0 + ik];
+                                if (bin >= 0 && bin < args.ne_bt0) {
+                                    mv += ((device const float *) bias_table)[(q_flat*args.ne02 + iq2)*args.ne_bt0 + bin];
+                                }
+                            }
+                        }
+
                         if (FC_flash_attn_ext_vec_has_bias) {
-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty]*slope;
+                            mqk[qq][tx] += mv*slope;
                         } else {
-                            mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty];
+                            mqk[qq][tx] += mv;
                         }
 
                         ss[qq*C + NE*tx + ty] = mqk[qq][tx];

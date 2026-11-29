@@ -6,6 +6,7 @@ constant bool FC_flash_attn_ext_tensor_has_mask  [[function_constant(FC_FLASH_AT
 constant bool FC_flash_attn_ext_tensor_has_sinks [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 1)]];
 constant bool FC_flash_attn_ext_tensor_has_bias  [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 2)]];
 constant bool FC_flash_attn_ext_tensor_has_scap  [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 3)]];
+constant bool FC_flash_attn_ext_tensor_has_ibias [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 4)]];
 
 // ref: https://arxiv.org/pdf/2307.08691.pdf
 template<
@@ -24,6 +25,8 @@ kernel void kernel_flash_attn_ext_tensor(
         device const char * sinks,
         device const char * blk,
         device       char * dst,
+        device const char * bias_table,
+        device const char * bias_indices,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
@@ -180,7 +183,31 @@ kernel void kernel_flash_attn_ext_tensor(
                 }
             }
 
-            if (FC_flash_attn_ext_tensor_has_mask && blk_cur != 2 && iq1 + j < args.ne31) {
+            if (FC_flash_attn_ext_tensor_has_ibias) {
+                const int32_t iq = iq1 + j;
+                const bool use_mask = FC_flash_attn_ext_tensor_has_mask && blk_cur != 2 && iq < args.ne31;
+                if (iq < args.ne01) {
+                    const int64_t q_flat = (int64_t) iq3*args.ne01 + iq;
+                    device const int32_t * pbi = (device const int32_t *) bias_indices + q_flat*args.ne_bi0;
+                    device const float   * pbt = (device const float   *) bias_table   + (q_flat*args.ne02 + iq2)*args.ne_bt0;
+
+                    FOR_UNROLL (short ii = 0; ii < NC; ++ii) {
+                        const int32_t ik = ic + ii*NW + tiisg;
+                        float mv = use_mask ? (float) pm[jj][ik] : 0.0f;
+                        if (ik < args.ne_bi0) {
+                            const int32_t bin = pbi[ik];
+                            if (bin >= 0 && bin < args.ne_bt0) {
+                                mv += pbt[bin];
+                            }
+                        }
+                        s[ii] += slope*mv;
+                    }
+                } else if (use_mask) {
+                    FOR_UNROLL (short ii = 0; ii < NC; ++ii) {
+                        s[ii] += slope*(float) pm[jj][ic + ii*NW + tiisg];
+                    }
+                }
+            } else if (FC_flash_attn_ext_tensor_has_mask && blk_cur != 2 && iq1 + j < args.ne31) {
                 FOR_UNROLL (short ii = 0; ii < NC; ++ii) {
                     s[ii] += slope*(float) pm[jj][ic + ii*NW + tiisg];
                 }

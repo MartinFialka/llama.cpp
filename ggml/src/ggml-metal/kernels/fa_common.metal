@@ -3,6 +3,7 @@ constant bool FC_flash_attn_ext_has_sinks [[function_constant(FC_FLASH_ATTN_EXT 
 constant bool FC_flash_attn_ext_has_bias  [[function_constant(FC_FLASH_ATTN_EXT + 2)]];
 constant bool FC_flash_attn_ext_has_scap  [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
 constant bool FC_flash_attn_ext_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
+constant bool FC_flash_attn_ext_has_ibias [[function_constant(FC_FLASH_ATTN_EXT + 5)]];
 
 constant bool FC_flash_attn_ext_bc_mask [[function_constant(FC_FLASH_ATTN_EXT + 10)]];
 
@@ -43,6 +44,8 @@ void kernel_flash_attn_ext_impl(
         device const char * pad,
         device const char * blk,
         device       char * dst,
+        device const char * bias_table,
+        device const char * bias_indices,
         threadgroup  half * shmem_f16,
         uint3   tgpig,
         ushort  tiisg,
@@ -422,12 +425,37 @@ void kernel_flash_attn_ext_impl(
                     s2 = args.logit_softcap*precise::tanh(s2);
                 }
 
-                // mqk = mqk + slope*mask
-                if (blk_cur != 2) {
+                // mqk = mqk + slope*(mask + indexed_bias)
+                if (blk_cur != 2 || FC_flash_attn_ext_has_ibias) {
+                    s2_t mv = blk_cur != 2 ? s2_t(sm2[j*SH + tiisg]) : s2_t(0.0f);
+
+                    if (FC_flash_attn_ext_has_ibias) {
+                        const int32_t iq = iq1 + j;
+                        const int32_t ik = ic0*C + 2*tiisg;
+                        if (iq < args.ne01) {
+                            const int64_t q_flat = (int64_t) iq3*args.ne01 + iq;
+                            device const int32_t * pbi = (device const int32_t *) bias_indices + q_flat*args.ne_bi0;
+                            device const float   * pbt = (device const float   *) bias_table   + (q_flat*args.ne02 + iq2)*args.ne_bt0;
+
+                            if (ik < args.ne_bi0) {
+                                const int32_t bin0 = pbi[ik];
+                                if (bin0 >= 0 && bin0 < args.ne_bt0) {
+                                    mv[0] += pbt[bin0];
+                                }
+                            }
+                            if (ik + 1 < args.ne_bi0) {
+                                const int32_t bin1 = pbi[ik + 1];
+                                if (bin1 >= 0 && bin1 < args.ne_bt0) {
+                                    mv[1] += pbt[bin1];
+                                }
+                            }
+                        }
+                    }
+
                     if (FC_flash_attn_ext_has_bias) {
-                        s2 += s2_t(sm2[j*SH + tiisg])*slope;
+                        s2 += mv*slope;
                     } else {
-                        s2 += s2_t(sm2[j*SH + tiisg]);
+                        s2 += mv;
                     }
                 }
 
@@ -682,12 +710,14 @@ kernel void kernel_flash_attn_ext(
         device const char * pad,
         device const char * blk,
         device       char * dst,
+        device const char * bias_table,
+        device const char * bias_indices,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
 #define FWD_TMPL q_t, k_t, v_t, qk_t, s_t, o_t, kd4x4_t, nl_k, deq_k, vd4x4_t, nl_v, deq_v, DK, DV, Q, C
-#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, shmem_f16, tgpig, tiisg, sgitg
+#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, bias_table, bias_indices, shmem_f16, tgpig, tiisg, sgitg
     switch (FC_flash_attn_ext_nsg) {
       // note: disabled cases to reduce library load time
       //case 1: kernel_flash_attn_ext_impl<FWD_TMPL, 1>(FWD_ARGS); break;
