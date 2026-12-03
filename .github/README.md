@@ -18,6 +18,19 @@ Same weights, same quality, **+88% decode and +36–74% prefill on an M1 Max**. 
 
 Unit tests on `MTL0` (0 failures): `INK_EVAL=1` 149/149 (+240 `fa_vec`), `n_bins=` 56/56, `MUL_MAT`/`MUL_MAT_ID` (`nvfp4|q8_0`) 372/372. Greedy decode (`llama-cli -fa 1 --temp 0 -n 128`) produces coherent CoT and exact arithmetic at 43.8 tok/s.
 
+### Community run: M2 Max 32 GB
+
+MacBook Pro M2 Max (38-core GPU, 32 GB), `b12879-611fd4017`, `-fa on`, 32k context per slot; GGUFs with NVFP4 experts and every other weight Q8_0 (5.41 BPW).
+
+| | Inkling-2-Mini | Caveling-2-Mini |
+|---|---:|---:|
+| Decode, 1 slot | 49 tok/s | 50 tok/s |
+| Decode, 2 slots (per slot / total) | — | 32 / 62 tok/s |
+| MMLU-Pro, 140-question stratified pilot, zero-shot CoT, effort `high` | 82.5% ± 3.1 | 79.9% ± 3.1 |
+| Output tokens per answer (mean) / answers cut off at 32k | 3,587 / 4 | 1,895 / 1 |
+
+Memory (system total minus idle): 1 slot ≈ 20 GB, 2 slots ≈ 21 GB, 4 slots ≈ 23 GB idle. The score gap is not significant (McNemar p = 0.34).
+
 ## Build the GGUF locally (self-sovereign)
 
 Native `inkling2_loop` support is in upstream `ggml-org/llama.cpp` `b12845`. You can convert the official Hugging Face safetensors (`thinkingmachines/Inkling-2-Mini`) directly without third-party quant repos:
